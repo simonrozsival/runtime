@@ -1099,6 +1099,8 @@ namespace Mono.Linker
             return MethodIL.Create(method.Body);
         }
 
+        internal UnreachableBlocksOptimizer UnreachableBlocksOptimizer => _unreachableBlocksOptimizer;
+
         readonly HashSet<MemberReference> unresolved_reported = new();
 
         readonly HashSet<ExportedType> unresolved_exported_types_reported = new();

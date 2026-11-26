@@ -22,6 +22,7 @@ namespace Mono.Linker.Tests.Cases.Advanced
             TestTypeCheckKept_4(null);
 
             TypeCheckRemovalInExceptionFilter.Test();
+            TypeCheckGuardedCode.Test(null);
         }
 
         [Kept]
@@ -79,8 +80,7 @@ namespace Mono.Linker.Tests.Cases.Advanced
             "ldarg.0",
             "pop",
             "ldnull",
-            "brfalse.s il_6",
-            "ret",
+            "brfalse.s il_5",
             "call System.Void Mono.Linker.Tests.Cases.Advanced.TypeCheckRemoval/T6::Call()",
             "ret"
         })]
@@ -111,16 +111,13 @@ namespace Mono.Linker.Tests.Cases.Advanced
             "pop",
             "ldnull",
             "dup",
-            "brtrue.s il_a",
+            "pop",
             "pop",
             "ldnull",
-            "br.s il_f",
-            "ldfld System.Object Mono.Linker.Tests.Cases.Advanced.TypeCheckRemoval/T8::Instance",
+            "br.s il_9",
             "pop",
             "ldnull",
-            "brfalse.s il_15",
-            "ldc.i4.1",
-            "ret",
+            "brfalse.s il_d",
             "ldc.i4.2",
             "ret"
         })]
@@ -227,21 +224,16 @@ namespace Mono.Linker.Tests.Cases.Advanced
         {
         }
 
-        [Kept]
         class T8
         {
-            [Kept]
             public object Instance;
         }
 
         [Kept]
         class TypeCheckRemovalInExceptionFilter
         {
-            [Kept]
-            [KeptBaseType(typeof(Exception))]
             class TypeToCheckException : Exception
             {
-                [Kept]
                 public int Value;
             }
 
@@ -252,25 +244,20 @@ namespace Mono.Linker.Tests.Cases.Advanced
                 "pop",
                 "ldnull",
                 "pop",
-                "leave.s il_1f",
+                "leave.s il_13",
                 ".endtry",
                 ".filter",
                 "pop",
                 "ldnull",
                 "dup",
-                "brtrue.s il_f",
+                "pop",
                 "pop",
                 "ldc.i4.0",
-                "br.s il_1a",
-                "ldfld System.Int32 Mono.Linker.Tests.Cases.Advanced.TypeCheckRemoval/TypeCheckRemovalInExceptionFilter/TypeToCheckException::Value",
-                "ldc.i4.0",
-                "ceq",
-                "ldc.i4.0",
-                "cgt.un",
+                "br.s il_e",
                 "endfilter",
                 ".catch",
                 "pop",
-                "leave.s il_1f",
+                "leave.s il_13",
                 ".endcatch",
                 "ret"
             })]
@@ -292,43 +279,33 @@ namespace Mono.Linker.Tests.Cases.Advanced
                 ".try",
                 "newobj System.Void System.Object::.ctor()",
                 "pop",
-                "leave.s il_3a",
+                "leave.s il_22",
                 ".endtry",
                 ".filter",
                 "pop",
                 "ldnull",
                 "dup",
-                "brtrue.s il_11",
+                "pop",
                 "pop",
                 "ldc.i4.0",
-                "br.s il_1c",
-                "ldfld System.Int32 Mono.Linker.Tests.Cases.Advanced.TypeCheckRemoval/TypeCheckRemovalInExceptionFilter/TypeToCheckException::Value",
-                "ldc.i4.0",
-                "ceq",
-                "ldc.i4.0",
-                "cgt.un",
+                "br.s il_10",
                 "endfilter",
                 ".catch",
                 "pop",
-                "leave.s il_3a",
+                "leave.s il_22",
                 ".endcatch",
                 ".filter",
                 "pop",
                 "ldnull",
                 "dup",
-                "brtrue.s il_2a",
+                "pop",
                 "pop",
                 "ldc.i4.0",
-                "br.s il_35",
-                "ldfld System.Int32 Mono.Linker.Tests.Cases.Advanced.TypeCheckRemoval/TypeCheckRemovalInExceptionFilter/TypeToCheckException::Value",
-                "ldc.i4.1",
-                "ceq",
-                "ldc.i4.0",
-                "cgt.un",
+                "br.s il_1d",
                 "endfilter",
                 ".catch",
                 "pop",
-                "leave.s il_3a",
+                "leave.s il_22",
                 ".endcatch",
                 "ret",
             })]
@@ -351,6 +328,323 @@ namespace Mono.Linker.Tests.Cases.Advanced
             {
                 MethodWithFilterRemovalInTry(null);
                 MethodWithTwoFilters();
+            }
+        }
+
+        [Kept]
+        class TypeCheckGuardedCode
+        {
+            [Kept]
+            public static void Test(object o)
+            {
+                IfIs(o);
+                IfIsWithDeclaration(o);
+                IfIsNot(o);
+                SwitchOnType(o);
+                NullConditional(o);
+                GuardedTryFinally(o);
+                GuardedCodeInTry(o);
+                LambdaInGuardedCode.Test(o);
+                ValueType(o);
+                InstantiatedInSameMethod(o);
+                InstantiatedLater(o);
+                NestedGuards(o);
+                GuardedCodeInstantiatesNonGuardingType(o);
+                Instantiate();
+            }
+
+            [Kept]
+            [ExpectedInstructionSequence(new[] {
+                "ldarg.0",
+                "pop",
+                "ldnull",
+                "brfalse.s il_5",
+                "ret"
+            })]
+            static void IfIs(object o)
+            {
+                if (o is NeverInstantiated1)
+                    Guarded1.Run();
+            }
+
+            [Kept]
+            [ExpectBodyModified]
+            static int IfIsWithDeclaration(object o)
+            {
+                if (o is NeverInstantiated2 n)
+                    return n.Field;
+
+                return 0;
+            }
+
+            [Kept]
+            [ExpectBodyModified]
+            static void IfIsNot(object o)
+            {
+                if (o is not NeverInstantiated3)
+                    return;
+
+                Guarded3.Run();
+            }
+
+            [Kept]
+            [ExpectBodyModified]
+            static int SwitchOnType(object o)
+            {
+                switch (o)
+                {
+                    case NeverInstantiated4 n:
+                        return n.Field;
+                    case Instantiated4:
+                        return 1;
+                    default:
+                        return 0;
+                }
+            }
+
+            [Kept]
+            [ExpectBodyModified]
+            static void NullConditional(object o)
+            {
+                (o as NeverInstantiated5)?.Method();
+            }
+
+            [Kept]
+            [ExpectBodyModified]
+            static void GuardedTryFinally(object o)
+            {
+                if (o is NeverInstantiated6)
+                {
+                    try
+                    {
+                        Guarded6.Run();
+                    }
+                    finally
+                    {
+                        Guarded6.Cleanup();
+                    }
+                }
+            }
+
+            [Kept]
+            [ExpectBodyModified]
+            static void GuardedCodeInTry(object o)
+            {
+                try
+                {
+                    if (o is NeverInstantiated7)
+                        Guarded7.Run();
+                }
+                catch (Exception)
+                {
+                }
+            }
+
+            [Kept]
+            class LambdaInGuardedCode
+            {
+                [Kept]
+                [ExpectBodyModified]
+                public static void Test(object o)
+                {
+                    if (o is NeverInstantiated8)
+                    {
+                        Action a = () => Guarded8.Run();
+                        a();
+                    }
+                }
+            }
+
+            [Kept]
+            [ExpectBodyModified]
+            static void ValueType(object o)
+            {
+                if (o is NeverInstantiatedStruct)
+                    Guarded9.Run();
+            }
+
+            [Kept]
+            static object InstantiatedInSameMethod(object o)
+            {
+                if (o is InstantiatedInSameMethodType)
+                    KeptGuarded10.Run();
+
+                return new InstantiatedInSameMethodType();
+            }
+
+            [Kept]
+            static void InstantiatedLater(object o)
+            {
+                if (o is InstantiatedLaterType)
+                    KeptGuarded11.Run();
+            }
+
+            [Kept]
+            [ExpectBodyModified]
+            static void NestedGuards(object o)
+            {
+                if (o is InstantiatedLaterType)
+                {
+                    KeptGuarded12.Run();
+                    if (o is NeverInstantiated12)
+                        Guarded12.Run();
+                }
+            }
+
+            [Kept]
+            static void GuardedCodeInstantiatesNonGuardingType(object o)
+            {
+                if (o is InstantiatedLaterType)
+                    CreateNonGuardingType();
+
+                Use(o as NonGuardingType);
+            }
+
+            [Kept]
+            static void CreateNonGuardingType() => Use(new NonGuardingType());
+
+            [Kept]
+            static void Use(object o) { }
+
+            [Kept]
+            static void Instantiate() => CreateInstances();
+
+            [Kept]
+            static void CreateInstances()
+            {
+                new Instantiated4();
+                new InstantiatedLaterType();
+            }
+
+            class NeverInstantiated1
+            {
+            }
+
+            static class Guarded1
+            {
+                public static void Run() { }
+            }
+
+            [Kept]
+            class NeverInstantiated2
+            {
+                public int Field;
+            }
+
+            class NeverInstantiated3
+            {
+            }
+
+            static class Guarded3
+            {
+                public static void Run() { }
+            }
+
+            [Kept]
+            class NeverInstantiated4
+            {
+                public int Field;
+            }
+
+            [Kept]
+            class Instantiated4
+            {
+                [Kept]
+                public Instantiated4() { }
+            }
+
+            class NeverInstantiated5
+            {
+                public void Method() { }
+            }
+
+            class NeverInstantiated6
+            {
+            }
+
+            static class Guarded6
+            {
+                public static void Run() { }
+
+                public static void Cleanup() { }
+            }
+
+            class NeverInstantiated7
+            {
+            }
+
+            static class Guarded7
+            {
+                public static void Run() { }
+            }
+
+            class NeverInstantiated8
+            {
+            }
+
+            static class Guarded8
+            {
+                public static void Run() { }
+            }
+
+            struct NeverInstantiatedStruct
+            {
+            }
+
+            static class Guarded9
+            {
+                public static void Run() { }
+            }
+
+            [Kept]
+            class InstantiatedInSameMethodType
+            {
+                [Kept]
+                public InstantiatedInSameMethodType() { }
+            }
+
+            [Kept]
+            static class KeptGuarded10
+            {
+                [Kept]
+                public static void Run() { }
+            }
+
+            [Kept]
+            class InstantiatedLaterType
+            {
+                [Kept]
+                public InstantiatedLaterType() { }
+            }
+
+            [Kept]
+            static class KeptGuarded11
+            {
+                [Kept]
+                public static void Run() { }
+            }
+
+            [Kept]
+            static class KeptGuarded12
+            {
+                [Kept]
+                public static void Run() { }
+            }
+
+            class NeverInstantiated12
+            {
+            }
+
+            [Kept]
+            class NonGuardingType
+            {
+                [Kept]
+                public NonGuardingType() { }
+            }
+
+            static class Guarded12
+            {
+                public static void Run() { }
             }
         }
     }

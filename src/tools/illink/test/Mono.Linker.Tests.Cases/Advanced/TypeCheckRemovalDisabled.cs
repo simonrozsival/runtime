@@ -10,6 +10,7 @@ namespace Mono.Linker.Tests.Cases.Advanced
         public static void Main()
         {
             TestTypeCheckKept_1(null);
+            TestGuardedCodeKept(null);
         }
 
         [Kept]
@@ -20,8 +21,27 @@ namespace Mono.Linker.Tests.Cases.Advanced
         }
 
         [Kept]
+        static void TestGuardedCodeKept(object o)
+        {
+            if (o is C2)
+                C2Guarded.Run();
+        }
+
+        [Kept]
         public class C1
         {
+        }
+
+        [Kept]
+        public class C2
+        {
+        }
+
+        [Kept]
+        static class C2Guarded
+        {
+            [Kept]
+            public static void Run() { }
         }
     }
 }

@@ -88,6 +88,68 @@ namespace Mono.Linker.Steps
             }
         }
 
+        /// <summary>
+        /// Computes which instructions of the method body are reachable when every <c>isinst</c> instruction
+        /// for which <paramref name="isTypeCheckKnownToFail"/> returns true always produces null.
+        /// </summary>
+        /// <returns>The reachability map indexed by instruction, or null if no such type check changes the control flow.</returns>
+        public BitArray? GetReachableInstructionsWithFailingTypeChecks(MethodBody body, Func<Instruction, bool> isTypeCheckKnownToFail)
+        {
+            if (!IsMethodSupportedForTypeCheckFolding(body.Method))
+                return null;
+
+            var reducer = new BodyReducer(body, _context);
+            if (!reducer.FoldFailingTypeChecks(isTypeCheckKnownToFail))
+                return null;
+
+            return reducer.GetReachableInstructionsAfterFolding();
+        }
+
+        /// <summary>
+        /// Removes the code which is unreachable because every <c>isinst</c> instruction for which
+        /// <paramref name="isTypeCheckKnownToFail"/> returns true always produces null.
+        /// The type check instructions themselves are not rewritten.
+        /// </summary>
+        public bool RemoveCodeGuardedByFailingTypeChecks(MethodBody body, Func<Instruction, bool> isTypeCheckKnownToFail)
+        {
+            if (!IsMethodSupportedForTypeCheckFolding(body.Method))
+                return false;
+
+            var reducer = new BodyReducer(body, _context);
+            if (!reducer.FoldFailingTypeChecks(isTypeCheckKnownToFail))
+                return false;
+
+            try
+            {
+                if (!reducer.RewriteBody())
+                    return false;
+            }
+            catch (Exception e)
+            {
+                throw new InternalErrorException($"Could not process the body of method '{body.Method.GetDisplayName()}'.", e);
+            }
+
+            _context.LogMessage($"Reduced '{reducer.InstructionsReplaced}' instructions guarded by type checks against types which are never instantiated in method '{body.Method.GetDisplayName()}'.");
+            return true;
+        }
+
+        static bool IsMethodSupportedForTypeCheckFolding(MethodDefinition method)
+        {
+            if (!IsMethodSupported(method))
+                return false;
+
+#pragma warning disable RS0030 // This optimizer is the reason for the banned API, so it needs to use the Cecil directly
+            foreach (var instr in method.Body.Instructions)
+#pragma warning restore RS0030
+            {
+                // The reachability analysis does not support these
+                if (instr.OpCode.FlowControl is FlowControl.Break or FlowControl.Phi)
+                    return false;
+            }
+
+            return true;
+        }
+
         static bool IsMethodSupported(MethodDefinition method)
         {
             if (!method.HasBody)
@@ -996,6 +1058,34 @@ namespace Mono.Linker.Steps
             static bool IsConditionalBranch(OpCode opCode)
             => opCode.Code is Code.Brfalse or Code.Brfalse_S or Code.Brtrue or Code.Brtrue_S;
 
+            public bool FoldFailingTypeChecks(Func<Instruction, bool> isTypeCheckKnownToFail)
+            {
+                bool changed = false;
+                var instructions = Instructions;
+                for (int i = 0; i < instructions.Count; ++i)
+                {
+                    var instr = instructions[i];
+                    if (instr.OpCode.Code != Code.Isinst || !isTypeCheckKnownToFail(instr))
+                        continue;
+
+                    // Only the result of the type check is needed to evaluate the conditions which use it.
+                    // The operand remains on the stack in the folded view, which is never written back.
+                    Rewrite(i, Instruction.Create(OpCodes.Ldnull));
+                    changed = true;
+                }
+
+                return changed;
+            }
+
+            public BitArray? GetReachableInstructionsAfterFolding()
+            {
+                Debug.Assert(FoldedInstructions != null);
+                if (!RemoveConditions())
+                    return null;
+
+                return GetReachableInstructionsMap(out _);
+            }
+
             void RemoveUnreachableInstructions(BitArray reachable)
             {
                 LinkerILProcessor processor = Body.GetLinkerILProcessor();
@@ -1093,20 +1183,20 @@ namespace Mono.Linker.Steps
                                     continue;
                                 }
 
-                                if (operand is null && (opcode.Code == Code.Brfalse || opcode.Code == Code.Brfalse_S))
+                                if (operand is null && IsConditionalBranch(opcode))
                                 {
                                     if (IsJumpTargetRange(i, i))
                                         continue;
 
                                     RewriteToNop(i - 1);
-                                    Rewrite(i, Instruction.Create(OpCodes.Br, (Instruction)instr.Operand));
+                                    RewriteCondition(i, instr, 0);
                                     changed = true;
                                     continue;
                                 }
                             }
 
-                            // Common pattern generated by C# compiler in debug mode
-                            if (i >= 3 && GetConstantValue(FoldedInstructions[i - 3], out operand) && operand is int opint2 && IsPairedStlocLdloc(FoldedInstructions[i - 2], FoldedInstructions[i - 1]))
+                            // Common pattern generated by C# compiler in debug mode, and for pattern matching with a declaration (o is T t)
+                            if (i >= 3 && GetConstantValue(FoldedInstructions[i - 3], out operand) && (operand is int || (operand is null && IsConditionalBranch(opcode))) && IsPairedStlocLdloc(FoldedInstructions[i - 2], FoldedInstructions[i - 1]))
                             {
                                 if (IsJumpTargetRange(i - 2, i))
                                     continue;
@@ -1114,7 +1204,20 @@ namespace Mono.Linker.Steps
                                 RewriteToNop(i - 3);
                                 RewriteToNop(i - 2);
                                 RewriteToNop(i - 1);
-                                RewriteCondition(i, instr, opint2);
+                                RewriteCondition(i, instr, operand is int opint2 ? opint2 : 0);
+
+                                changed = true;
+                                continue;
+                            }
+
+                            // Pattern generated by C# compiler for null-conditional and null-coalescing operators (o as T)?.M()
+                            if (i >= 2 && FoldedInstructions[i - 1].OpCode.Code == Code.Dup && IsConditionalBranch(opcode) && GetConstantValue(FoldedInstructions[i - 2], out operand) && operand is null)
+                            {
+                                if (IsJumpTargetRange(i - 1, i))
+                                    continue;
+
+                                RewriteToNop(i - 1);
+                                RewriteCondition(i, instr, 0);
 
                                 changed = true;
                                 continue;

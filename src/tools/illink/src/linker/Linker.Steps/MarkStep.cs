@@ -31,6 +31,7 @@
 //
 
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
@@ -70,6 +71,13 @@ namespace Mono.Linker.Steps
         protected List<(MethodBody, MessageOrigin)> _unreachableBodies;
 
         readonly List<(TypeDefinition Type, MethodBody Body, Instruction Instr)> _pending_isinst_instr;
+
+        // Method bodies with code which is only reachable when a type check against a type which is not
+        // instantiated succeeds. That code is marked only once the type becomes instantiated, and removed
+        // after marking otherwise. The value tracks which instructions of the body have been marked.
+        readonly Dictionary<MethodBody, BitArray> _typeCheckGuardedBodies;
+        readonly Dictionary<TypeDefinition, HashSet<MethodBody>> _typeCheckGuardedBodiesByType;
+        readonly HashSet<MethodBody> _typeCheckGuardedBodiesToRescan;
 
         // Stores, for compiler-generated methods only, whether they require the reflection
         // method body scanner.
@@ -232,6 +240,9 @@ namespace Mono.Linker.Steps
             _dynamicInterfaceCastableImplementationTypes = new List<TypeDefinition>();
             _unreachableBodies = new List<(MethodBody, MessageOrigin)>();
             _pending_isinst_instr = new List<(TypeDefinition, MethodBody, Instruction)>();
+            _typeCheckGuardedBodies = new Dictionary<MethodBody, BitArray>();
+            _typeCheckGuardedBodiesByType = new Dictionary<TypeDefinition, HashSet<MethodBody>>();
+            _typeCheckGuardedBodiesToRescan = new HashSet<MethodBody>();
             _entireTypesMarked = new HashSet<TypeDefinition>();
             _compilerGeneratedMethodRequiresScanner = new Dictionary<MethodBody, bool>();
             _typeMapHandler = new TypeMapHandler();
@@ -390,8 +401,10 @@ namespace Mono.Linker.Steps
                 ProcessMarkedPending() ||
                 ProcessLazyAttributes() ||
                 ProcessLateMarkedAttributes() ||
-                MarkFullyPreservedAssemblies()) ;
+                MarkFullyPreservedAssemblies() ||
+                ProcessTypeCheckGuardedBodies()) ;
 
+            RemoveCodeGuardedByFailingTypeChecks();
             ProcessPendingTypeChecks();
         }
 
@@ -458,6 +471,7 @@ namespace Mono.Linker.Steps
                 ProcessInterfaceMethods();
                 ProcessDynamicCastableImplementationInterfaces();
                 ProcessPendingBodies();
+                ProcessTypeCheckGuardedBodies();
                 DoAdditionalProcessing();
             }
 
@@ -544,6 +558,205 @@ namespace Mono.Linker.Steps
 
                 Context.LogMessage($"Removing typecheck of '{type.FullName}' inside '{item.Body.Method.GetDisplayName()}' method.");
             }
+        }
+
+        bool TryGetTypeOfFailingTypeCheck(Instruction instruction, [NotNullWhen(true)] out TypeDefinition? type)
+        {
+            // Keep in sync with the conditions in MarkInstruction which defer marking of the type
+            type = null;
+            if (instruction.OpCode.Code != Code.Isinst || instruction.Operand is TypeSpecification or GenericParameter)
+                return false;
+
+            type = Context.TryResolve((TypeReference)instruction.Operand);
+            return type is not null && !type.IsInterface && !Annotations.IsInstantiated(type);
+        }
+
+        /// <summary>
+        /// Returns which instructions of the method are reachable with the current set of instantiated types,
+        /// or null if all of them are. Code which is only reachable when a type check against a type which is not
+        /// instantiated succeeds is not reachable.
+        /// </summary>
+        BitArray? GetInstructionsReachableWithFailingTypeChecks(MethodIL methodIL, HashSet<TypeDefinition>? guardTypes = null)
+        {
+            if (!Context.CanApplyOptimization(CodeOptimizations.UnusedTypeChecks, methodIL.Method.DeclaringType.Module.Assembly))
+                return null;
+
+            bool hasFailingTypeCheck = false;
+            foreach (Instruction instruction in methodIL.Instructions)
+            {
+                if (TryGetTypeOfFailingTypeCheck(instruction, out _))
+                {
+                    hasFailingTypeCheck = true;
+                    break;
+                }
+            }
+
+            if (!hasFailingTypeCheck)
+                return null;
+
+            BitArray? reachable = Context.UnreachableBlocksOptimizer.GetReachableInstructionsWithFailingTypeChecks(methodIL.Body, instr =>
+            {
+                if (!TryGetTypeOfFailingTypeCheck(instr, out TypeDefinition? type))
+                    return false;
+
+                guardTypes?.Add(type);
+                return true;
+            });
+
+            if (reachable is null || reachable.HasAllSet())
+            {
+                guardTypes?.Clear();
+                return null;
+            }
+
+            return reachable;
+        }
+
+        void TrackTypeCheckGuardedBody(MethodBody body, BitArray markedInstructions, HashSet<TypeDefinition> guardTypes)
+        {
+            _typeCheckGuardedBodies[body] = markedInstructions;
+
+            foreach (TypeDefinition type in guardTypes)
+            {
+                // The type might have been instantiated while the body was being marked
+                if (Annotations.IsInstantiated(type))
+                {
+                    _typeCheckGuardedBodiesToRescan.Add(body);
+                    continue;
+                }
+
+                if (!_typeCheckGuardedBodiesByType.TryGetValue(type, out HashSet<MethodBody>? bodies))
+                {
+                    bodies = new HashSet<MethodBody>();
+                    _typeCheckGuardedBodiesByType.Add(type, bodies);
+                }
+
+                bodies.Add(body);
+            }
+        }
+
+        void OnTypeInstantiated(TypeDefinition type)
+        {
+            if (_typeCheckGuardedBodiesByType.Remove(type, out HashSet<MethodBody>? bodies))
+                _typeCheckGuardedBodiesToRescan.UnionWith(bodies);
+        }
+
+        /// <summary>
+        /// Marks the code which became reachable because a type which guarded it through a type check got instantiated.
+        /// </summary>
+        bool ProcessTypeCheckGuardedBodies()
+        {
+            if (_typeCheckGuardedBodiesToRescan.Count == 0)
+                return false;
+
+            while (_typeCheckGuardedBodiesToRescan.Count > 0)
+            {
+                MethodBody[] bodies = _typeCheckGuardedBodiesToRescan.ToArray();
+                _typeCheckGuardedBodiesToRescan.Clear();
+
+                foreach (MethodBody body in bodies)
+                {
+                    // Bodies stay registered under types which didn't affect control flow, so they can get here after all their code was marked
+                    if (!_typeCheckGuardedBodies.TryGetValue(body, out BitArray? markedInstructions))
+                        continue;
+
+                    MethodIL methodIL = Context.GetMethodIL(body);
+                    var guardTypes = new HashSet<TypeDefinition>();
+                    BitArray? reachable = GetInstructionsReachableWithFailingTypeChecks(methodIL, guardTypes);
+
+                    // The data-flow requirements of the instructions were already accounted for when the body was first marked
+                    bool requiresReflectionMethodBodyScanner = false;
+                    MessageOrigin ilOrigin = new MessageOrigin(methodIL.Method);
+                    Collection<Instruction> instructions = methodIL.Instructions;
+                    Debug.Assert(instructions.Count == markedInstructions.Count);
+                    for (int i = 0; i < instructions.Count; i++)
+                    {
+                        if (markedInstructions[i] || (reachable is not null && !reachable[i]))
+                            continue;
+
+                        MarkInstruction(instructions[i], methodIL.Method, ref requiresReflectionMethodBodyScanner, ref ilOrigin);
+                        markedInstructions[i] = true;
+                    }
+
+                    if (reachable is null)
+                        _typeCheckGuardedBodies.Remove(body);
+                    else
+                        TrackTypeCheckGuardedBody(body, markedInstructions, guardTypes);
+                }
+            }
+
+            return true;
+        }
+
+        void RemoveCodeGuardedByFailingTypeChecks()
+        {
+            foreach (var (body, markedInstructions) in _typeCheckGuardedBodies)
+            {
+#if DEBUG
+                BitArray? reachable = GetInstructionsReachableWithFailingTypeChecks(Context.GetMethodIL(body));
+                Debug.Assert(reachable is not null && reachable.Count == markedInstructions.Count);
+                for (int i = 0; i < reachable.Count; i++)
+                    Debug.Assert(!reachable[i] || markedInstructions[i], $"Reachable instruction {i} in '{body.Method.GetDisplayName()}' was not marked.");
+#endif
+                Context.UnreachableBlocksOptimizer.RemoveCodeGuardedByFailingTypeChecks(body, instr => TryGetTypeOfFailingTypeCheck(instr, out _));
+            }
+        }
+
+        /// <summary>
+        /// Returns the nested functions owned by the user method which can only be referenced from code
+        /// guarded by type checks against types which are not instantiated, or null if there are none.
+        /// </summary>
+        HashSet<MethodDefinition>? GetNestedFunctionsOnlyReachableFromTypeCheckGuardedCode(MethodIL userMethodIL, List<IMemberDefinition> compilerGeneratedCallees)
+        {
+            HashSet<MethodDefinition>? candidates = null;
+            foreach (var callee in compilerGeneratedCallees)
+            {
+                if (callee is MethodDefinition nestedFunction && nestedFunction.Body is not null)
+                    (candidates ??= new HashSet<MethodDefinition>()).Add(nestedFunction);
+            }
+
+            if (candidates is null)
+                return null;
+
+            bool foundGuardedCode = false;
+            var worklist = new Stack<MethodIL>();
+            worklist.Push(userMethodIL);
+            foreach (var callee in compilerGeneratedCallees)
+            {
+                if (callee is TypeDefinition stateMachineType)
+                {
+                    foreach (var method in stateMachineType.Methods)
+                    {
+                        if (method.Body is MethodBody stateMachineBody)
+                            worklist.Push(Context.GetMethodIL(stateMachineBody));
+                    }
+                }
+            }
+
+            while (worklist.Count > 0)
+            {
+                MethodIL methodIL = worklist.Pop();
+                BitArray? reachable = _typeCheckGuardedBodies.TryGetValue(methodIL.Body, out BitArray? marked)
+                    ? marked
+                    : GetInstructionsReachableWithFailingTypeChecks(methodIL);
+                foundGuardedCode |= reachable is not null;
+
+                Collection<Instruction> instructions = methodIL.Instructions;
+                for (int i = 0; i < instructions.Count; i++)
+                {
+                    if (reachable is not null && !reachable[i])
+                        continue;
+
+                    if (instructions[i].Operand is MethodReference methodReference &&
+                        Context.TryResolve(methodReference) is MethodDefinition referencedMethod &&
+                        candidates.Remove(referencedMethod))
+                    {
+                        worklist.Push(Context.GetMethodIL(referencedMethod.Body));
+                    }
+                }
+            }
+
+            return foundGuardedCode && candidates.Count > 0 ? candidates : null;
         }
 
         void ProcessQueue()
@@ -3592,6 +3805,7 @@ namespace Mono.Linker.Steps
                 return;
 
             Annotations.MarkInstantiated(type);
+            OnTypeInstantiated(type);
 
             _typeMapHandler.ProcessType(type);
 
@@ -3883,50 +4097,45 @@ namespace Mono.Linker.Steps
 
         bool CheckRequiresReflectionMethodBodyScanner(MethodIL methodIL)
         {
-            // This method is only called on reflection access to compiler-generated methods.
+            // This method is only called on reflection access to compiler-generated methods, and for nested functions
+            // which are only referenced from code guarded by failing type checks.
             // This should be uncommon, so don't cache the result.
             if (ReflectionMethodBodyScanner.RequiresReflectionMethodBodyScannerForMethodBody(Context, methodIL.Method))
                 return true;
 
             foreach (Instruction instruction in methodIL.Instructions)
             {
-                switch (instruction.OpCode.OperandType)
-                {
-                    case OperandType.InlineField:
-                        if (InstructionRequiresReflectionMethodBodyScannerForFieldAccess(instruction))
-                            return true;
-                        break;
-
-                    case OperandType.InlineMethod:
-                        if (ReflectionMethodBodyScanner.RequiresReflectionMethodBodyScannerForCallSite(Context, (MethodReference)instruction.Operand))
-                            return true;
-                        break;
-
-                    case OperandType.InlineType:
-                        if (InstructionRequiresReflectionMethodBodyScannerForTypeAccess(instruction))
-                            return true;
-                        break;
-
-                    case OperandType.InlineTok:
-                        if (instruction.Operand is FieldReference)
-                        {
-                            if (InstructionRequiresReflectionMethodBodyScannerForFieldAccess(instruction))
-                                return true;
-                        }
-                        else if (instruction.Operand is TypeReference)
-                        {
-                            if (InstructionRequiresReflectionMethodBodyScannerForTypeAccess(instruction))
-                                return true;
-                        }
-                        else if (instruction.Operand is MethodReference methodReference)
-                        {
-                            if (ReflectionMethodBodyScanner.RequiresReflectionMethodBodyScannerForCallSite(Context, methodReference))
-                                return true;
-                        }
-                        break;
-                }
+                if (InstructionRequiresReflectionMethodBodyScanner(instruction))
+                    return true;
             }
             return false;
+        }
+
+        bool InstructionRequiresReflectionMethodBodyScanner(Instruction instruction)
+        {
+            switch (instruction.OpCode.OperandType)
+            {
+                case OperandType.InlineField:
+                    return InstructionRequiresReflectionMethodBodyScannerForFieldAccess(instruction);
+
+                case OperandType.InlineMethod:
+                    return ReflectionMethodBodyScanner.RequiresReflectionMethodBodyScannerForCallSite(Context, (MethodReference)instruction.Operand);
+
+                case OperandType.InlineType:
+                    return InstructionRequiresReflectionMethodBodyScannerForTypeAccess(instruction);
+
+                case OperandType.InlineTok:
+                    return instruction.Operand switch
+                    {
+                        FieldReference => InstructionRequiresReflectionMethodBodyScannerForFieldAccess(instruction),
+                        TypeReference => InstructionRequiresReflectionMethodBodyScannerForTypeAccess(instruction),
+                        MethodReference methodReference => ReflectionMethodBodyScanner.RequiresReflectionMethodBodyScannerForCallSite(Context, methodReference),
+                        _ => false
+                    };
+
+                default:
+                    return false;
+            }
         }
 
         // Keep the return value of this method in sync with that of CheckRequiresReflectionMethodBodyScanner.
@@ -3962,8 +4171,24 @@ namespace Mono.Linker.Steps
             requiresReflectionMethodBodyScanner =
                 ReflectionMethodBodyScanner.RequiresReflectionMethodBodyScannerForMethodBody(Context, methodIL.Method);
             MessageOrigin ilOrigin = new MessageOrigin(methodIL.Method);
-            foreach (Instruction instruction in methodIL.Instructions)
-                MarkInstruction(instruction, methodIL.Method, ref requiresReflectionMethodBodyScanner, ref ilOrigin);
+            var guardTypes = new HashSet<TypeDefinition>();
+            BitArray? reachableInstructions = GetInstructionsReachableWithFailingTypeChecks(methodIL, guardTypes);
+            Collection<Instruction> instructions = methodIL.Instructions;
+            for (int i = 0; i < instructions.Count; i++)
+            {
+                if (reachableInstructions is null || reachableInstructions[i])
+                {
+                    MarkInstruction(instructions[i], methodIL.Method, ref requiresReflectionMethodBodyScanner, ref ilOrigin);
+                }
+                else
+                {
+                    // The data-flow scan covers the whole body, so it has to run even if only the code which is not marked yet requires it
+                    requiresReflectionMethodBodyScanner |= InstructionRequiresReflectionMethodBodyScanner(instructions[i]);
+                }
+            }
+
+            if (reachableInstructions is not null)
+                TrackTypeCheckGuardedBody(methodIL.Body, reachableInstructions, guardTypes);
 
             MarkInterfacesNeededByBodyStack(methodIL);
 
@@ -4186,6 +4411,12 @@ namespace Mono.Linker.Steps
             // all of the compiler-generated code it owns, so first check any compiler-generated callees.
             if (Context.CompilerGeneratedState.TryGetCompilerGeneratedCalleesForUserMethod(methodIL.Method, out List<IMemberDefinition>? compilerGeneratedCallees))
             {
+                // Nested functions which are only referenced from code guarded by failing type checks are not marked here.
+                // If that code becomes reachable, marking the reference marks the nested function and its body.
+                HashSet<MethodDefinition>? guardedNestedFunctions = _typeCheckGuardedBodies.Count > 0
+                    ? GetNestedFunctionsOnlyReachableFromTypeCheckGuardedCode(methodIL, compilerGeneratedCallees)
+                    : null;
+
                 foreach (var compilerGeneratedCallee in compilerGeneratedCallees)
                 {
                     switch (compilerGeneratedCallee)
@@ -4193,6 +4424,12 @@ namespace Mono.Linker.Steps
                         case MethodDefinition nestedFunction:
                             if (nestedFunction.Body is MethodBody nestedBody)
                             {
+                                if (guardedNestedFunctions?.Contains(nestedFunction) == true)
+                                {
+                                    requiresReflectionMethodBodyScanner |= CheckRequiresReflectionMethodBodyScanner(Context.GetMethodIL(nestedBody));
+                                    break;
+                                }
+
                                 var nestedOrigin = new MessageOrigin(nestedFunction);
                                 requiresReflectionMethodBodyScanner |= MarkAndCheckRequiresReflectionMethodBodyScanner(Context.GetMethodIL(nestedBody), nestedOrigin);
                             }

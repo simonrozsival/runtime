@@ -297,12 +297,7 @@ namespace Mono.Linker.Tests.Cases.Reflection
             "cgt.un",
             "stloc.0",
             "ldloc.0",
-            "brfalse.s il_18",
-            "nop",
-            "ldstr 'Type deriving from TypeCheckOnlyClass instantiated.'",
-            "call System.Void System.Console::WriteLine(System.String)",
-            "nop",
-            "nop",
+            "brfalse.s il_b",
             "ret",
         ])]
         private static void CheckTypeCheckOnlyClass(object o)
@@ -323,12 +318,7 @@ namespace Mono.Linker.Tests.Cases.Reflection
             "cgt.un",
             "stloc.0",
             "ldloc.0",
-            "brfalse.s il_18",
-            "nop",
-            "ldstr 'Type deriving from TrimTarget instantiated.'",
-            "call System.Void System.Console::WriteLine(System.String)",
-            "nop",
-            "nop",
+            "brfalse.s il_b",
             "ret"
             ])]
         private static void CheckTrimTarget(object o)
