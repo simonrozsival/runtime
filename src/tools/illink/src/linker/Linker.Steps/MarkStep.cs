@@ -79,6 +79,9 @@ namespace Mono.Linker.Steps
         readonly Dictionary<TypeDefinition, HashSet<MethodBody>> _typeCheckGuardedBodiesByType;
         readonly HashSet<MethodBody> _typeCheckGuardedBodiesToRescan;
 
+        // State machines of nested functions which were only reachable from code guarded by failing type checks, by nested function
+        readonly Dictionary<MethodDefinition, List<TypeDefinition>> _stateMachinesOfGuardedNestedFunctions;
+
         // Stores, for compiler-generated methods only, whether they require the reflection
         // method body scanner.
         readonly Dictionary<MethodBody, bool> _compilerGeneratedMethodRequiresScanner;
@@ -243,6 +246,7 @@ namespace Mono.Linker.Steps
             _typeCheckGuardedBodies = new Dictionary<MethodBody, BitArray>();
             _typeCheckGuardedBodiesByType = new Dictionary<TypeDefinition, HashSet<MethodBody>>();
             _typeCheckGuardedBodiesToRescan = new HashSet<MethodBody>();
+            _stateMachinesOfGuardedNestedFunctions = new Dictionary<MethodDefinition, List<TypeDefinition>>();
             _entireTypesMarked = new HashSet<TypeDefinition>();
             _compilerGeneratedMethodRequiresScanner = new Dictionary<MethodBody, bool>();
             _typeMapHandler = new TypeMapHandler();
@@ -401,8 +405,7 @@ namespace Mono.Linker.Steps
                 ProcessMarkedPending() ||
                 ProcessLazyAttributes() ||
                 ProcessLateMarkedAttributes() ||
-                MarkFullyPreservedAssemblies() ||
-                ProcessTypeCheckGuardedBodies()) ;
+                MarkFullyPreservedAssemblies()) ;
 
             RemoveCodeGuardedByFailingTypeChecks();
             ProcessPendingTypeChecks();
@@ -461,17 +464,23 @@ namespace Mono.Linker.Steps
 
         bool ProcessPrimaryQueue()
         {
-            if (QueueIsEmpty())
+            // Types can get instantiated outside of the primary queue, for example by marking fully preserved assemblies
+            if (QueueIsEmpty() && _typeCheckGuardedBodiesToRescan.Count == 0)
                 return false;
 
-            while (!QueueIsEmpty())
+            while (!QueueIsEmpty() || _typeCheckGuardedBodiesToRescan.Count > 0)
             {
                 ProcessQueue();
+
+                // Code which became reachable can mark types without marking any methods, so the passes which
+                // process marked types have to run after it
+                while (ProcessTypeCheckGuardedBodies())
+                    ProcessQueue();
+
                 ProcessMarkedTypesWithInterfaces();
                 ProcessInterfaceMethods();
                 ProcessDynamicCastableImplementationInterfaces();
                 ProcessPendingBodies();
-                ProcessTypeCheckGuardedBodies();
                 DoAdditionalProcessing();
             }
 
@@ -703,36 +712,43 @@ namespace Mono.Linker.Steps
         }
 
         /// <summary>
-        /// Returns the nested functions owned by the user method which can only be referenced from code
-        /// guarded by type checks against types which are not instantiated, or null if there are none.
+        /// Returns the nested functions and state machine types of a user method which are only reachable from code guarded by
+        /// type checks against types which are not instantiated, or null if there are none. A state machine type is reachable
+        /// when the method it implements is.
         /// </summary>
-        HashSet<MethodDefinition>? GetNestedFunctionsOnlyReachableFromTypeCheckGuardedCode(MethodIL userMethodIL, List<IMemberDefinition> compilerGeneratedCallees)
+        HashSet<IMemberDefinition>? GetCompilerGeneratedCodeOnlyReachableFromTypeCheckGuardedCode(MethodIL userMethodIL, List<IMemberDefinition> compilerGeneratedCallees)
         {
-            HashSet<MethodDefinition>? candidates = null;
+            if (!Context.CanApplyOptimization(CodeOptimizations.UnusedTypeChecks, userMethodIL.Method.DeclaringType.Module.Assembly))
+                return null;
+
+            var candidates = new HashSet<IMemberDefinition>();
+            var stateMachinesByOwner = new Dictionary<MethodDefinition, List<TypeDefinition>>();
             foreach (var callee in compilerGeneratedCallees)
             {
-                if (callee is MethodDefinition nestedFunction && nestedFunction.Body is not null)
-                    (candidates ??= new HashSet<MethodDefinition>()).Add(nestedFunction);
+                switch (callee)
+                {
+                    case MethodDefinition { Body: not null } nestedFunction:
+                        candidates.Add(nestedFunction);
+                        break;
+                    case TypeDefinition stateMachineType when Context.CompilerGeneratedState.TryGetOwningMethodForCompilerGeneratedMember(stateMachineType, out MethodDefinition? owner):
+                        candidates.Add(stateMachineType);
+                        if (!stateMachinesByOwner.TryGetValue(owner, out List<TypeDefinition>? stateMachines))
+                        {
+                            stateMachines = new List<TypeDefinition>();
+                            stateMachinesByOwner.Add(owner, stateMachines);
+                        }
+
+                        stateMachines.Add(stateMachineType);
+                        break;
+                }
             }
 
-            if (candidates is null)
+            if (candidates.Count == 0)
                 return null;
 
             bool foundGuardedCode = false;
             var worklist = new Stack<MethodIL>();
-            worklist.Push(userMethodIL);
-            foreach (var callee in compilerGeneratedCallees)
-            {
-                if (callee is TypeDefinition stateMachineType)
-                {
-                    foreach (var method in stateMachineType.Methods)
-                    {
-                        if (method.Body is MethodBody stateMachineBody)
-                            worklist.Push(Context.GetMethodIL(stateMachineBody));
-                    }
-                }
-            }
-
+            Reach(userMethodIL.Method);
             while (worklist.Count > 0)
             {
                 MethodIL methodIL = worklist.Pop();
@@ -751,12 +767,33 @@ namespace Mono.Linker.Steps
                         Context.TryResolve(methodReference) is MethodDefinition referencedMethod &&
                         candidates.Remove(referencedMethod))
                     {
-                        worklist.Push(Context.GetMethodIL(referencedMethod.Body));
+                        Reach(referencedMethod);
                     }
                 }
             }
 
             return foundGuardedCode && candidates.Count > 0 ? candidates : null;
+
+            void Reach(MethodDefinition method)
+            {
+                if (method.Body is MethodBody body)
+                    worklist.Push(Context.GetMethodIL(body));
+
+                if (!stateMachinesByOwner.TryGetValue(method, out List<TypeDefinition>? stateMachines))
+                    return;
+
+                foreach (TypeDefinition stateMachineType in stateMachines)
+                {
+                    if (!candidates.Remove(stateMachineType))
+                        continue;
+
+                    foreach (MethodDefinition stateMachineMethod in stateMachineType.Methods)
+                    {
+                        if (stateMachineMethod.Body is MethodBody stateMachineBody)
+                            worklist.Push(Context.GetMethodIL(stateMachineBody));
+                    }
+                }
+            }
         }
 
         void ProcessQueue()
@@ -4090,7 +4127,16 @@ namespace Mono.Linker.Steps
             // Data-flow (reflection scanning) for compiler-generated methods will happen as part of the
             // data-flow scan of the user-defined method which uses this compiler-generated method.
             if (CompilerGeneratedState.IsNestedFunctionOrStateMachineMember(body.Method))
+            {
+                // A nested function which was only reachable from code guarded by failing type checks became reachable
+                if (_stateMachinesOfGuardedNestedFunctions.Remove(body.Method, out List<TypeDefinition>? stateMachines))
+                {
+                    foreach (TypeDefinition stateMachineType in stateMachines)
+                        MarkStateMachineBodies(stateMachineType, ref requiresReflectionMethodBodyScanner);
+                }
+
                 return;
+            }
 
             MarkReflectionLikeDependencies(processedMethodBody, requiresReflectionMethodBodyScanner, origin);
         }
@@ -4411,11 +4457,10 @@ namespace Mono.Linker.Steps
             // all of the compiler-generated code it owns, so first check any compiler-generated callees.
             if (Context.CompilerGeneratedState.TryGetCompilerGeneratedCalleesForUserMethod(methodIL.Method, out List<IMemberDefinition>? compilerGeneratedCallees))
             {
-                // Nested functions which are only referenced from code guarded by failing type checks are not marked here.
-                // If that code becomes reachable, marking the reference marks the nested function and its body.
-                HashSet<MethodDefinition>? guardedNestedFunctions = _typeCheckGuardedBodies.Count > 0
-                    ? GetNestedFunctionsOnlyReachableFromTypeCheckGuardedCode(methodIL, compilerGeneratedCallees)
-                    : null;
+                // Nested functions which are only referenced from code guarded by failing type checks, and the state machines
+                // which implement them, are not marked here. If that code becomes reachable, marking the reference marks the
+                // nested function and its body, which marks its state machines.
+                HashSet<IMemberDefinition>? guardedCompilerGeneratedCode = GetCompilerGeneratedCodeOnlyReachableFromTypeCheckGuardedCode(methodIL, compilerGeneratedCallees);
 
                 foreach (var compilerGeneratedCallee in compilerGeneratedCallees)
                 {
@@ -4424,7 +4469,7 @@ namespace Mono.Linker.Steps
                         case MethodDefinition nestedFunction:
                             if (nestedFunction.Body is MethodBody nestedBody)
                             {
-                                if (guardedNestedFunctions?.Contains(nestedFunction) == true)
+                                if (guardedCompilerGeneratedCode?.Contains(nestedFunction) == true)
                                 {
                                     requiresReflectionMethodBodyScanner |= CheckRequiresReflectionMethodBodyScanner(Context.GetMethodIL(nestedBody));
                                     break;
@@ -4435,14 +4480,28 @@ namespace Mono.Linker.Steps
                             }
                             break;
                         case TypeDefinition stateMachineType:
-                            foreach (var method in stateMachineType.Methods)
+                            // The nested function might have been marked already, for example through reflection
+                            if (guardedCompilerGeneratedCode?.Contains(stateMachineType) == true &&
+                                Context.CompilerGeneratedState.TryGetOwningMethodForCompilerGeneratedMember(stateMachineType, out MethodDefinition? owner) &&
+                                !Annotations.IsProcessed(owner))
                             {
-                                if (method.Body is MethodBody stateMachineBody)
+                                foreach (var method in stateMachineType.Methods)
                                 {
-                                    var stateMachineOrigin = new MessageOrigin(method);
-                                    requiresReflectionMethodBodyScanner |= MarkAndCheckRequiresReflectionMethodBodyScanner(Context.GetMethodIL(stateMachineBody), stateMachineOrigin);
+                                    if (method.Body is MethodBody stateMachineBody)
+                                        requiresReflectionMethodBodyScanner |= CheckRequiresReflectionMethodBodyScanner(Context.GetMethodIL(stateMachineBody));
                                 }
+
+                                if (!_stateMachinesOfGuardedNestedFunctions.TryGetValue(owner, out List<TypeDefinition>? stateMachines))
+                                {
+                                    stateMachines = new List<TypeDefinition>();
+                                    _stateMachinesOfGuardedNestedFunctions.Add(owner, stateMachines);
+                                }
+
+                                stateMachines.Add(stateMachineType);
+                                break;
                             }
+
+                            MarkStateMachineBodies(stateMachineType, ref requiresReflectionMethodBodyScanner);
                             break;
                         default:
                             throw new InvalidOperationException();
@@ -4455,6 +4514,18 @@ namespace Mono.Linker.Steps
 
             var scanner = new ReflectionMethodBodyScanner(Context, this, origin);
             scanner.InterproceduralScan(methodIL);
+        }
+
+        void MarkStateMachineBodies(TypeDefinition stateMachineType, ref bool requiresReflectionMethodBodyScanner)
+        {
+            foreach (var method in stateMachineType.Methods)
+            {
+                if (method.Body is MethodBody stateMachineBody)
+                {
+                    var stateMachineOrigin = new MessageOrigin(method);
+                    requiresReflectionMethodBodyScanner |= MarkAndCheckRequiresReflectionMethodBodyScanner(Context.GetMethodIL(stateMachineBody), stateMachineOrigin);
+                }
+            }
         }
 
         protected class AttributeProviderPair

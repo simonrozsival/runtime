@@ -1,4 +1,6 @@
+Advanced.TypeCheckGuardedNestedFunctions
 Advanced.TypeCheckRemoval
+Advanced.TypeCheckRemovalLateInstantiation
 Attributes.AssemblyAttributeAccessesMembers
 Attributes.AssemblyAttributeIsRemovedIfOnlyTypesUsedInAssembly
 Attributes.CoreLibraryAssemblyAttributesAreKept

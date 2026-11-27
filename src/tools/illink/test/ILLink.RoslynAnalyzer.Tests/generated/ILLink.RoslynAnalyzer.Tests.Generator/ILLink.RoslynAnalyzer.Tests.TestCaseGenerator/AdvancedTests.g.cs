@@ -20,7 +20,19 @@ namespace ILLink.RoslynAnalyzer.Tests
         }
 
         [Fact]
+        public Task TypeCheckGuardedNestedFunctions()
+        {
+            return RunTest(allowMissingWarnings: true);
+        }
+
+        [Fact]
         public Task TypeCheckRemovalDisabled()
+        {
+            return RunTest(allowMissingWarnings: true);
+        }
+
+        [Fact]
+        public Task TypeCheckRemovalLateInstantiation()
         {
             return RunTest(allowMissingWarnings: true);
         }

@@ -5,6 +5,9 @@ using Mono.Linker.Tests.Cases.Expectations.Metadata;
 namespace Mono.Linker.Tests.Cases.Advanced
 {
     [SetupCompileArgument("/optimize+")]
+    [Define("IL_ASSEMBLY_AVAILABLE")]
+    [SetupCompileBefore("library.dll", new[] { "Dependencies/TypeCheckRemovalIL.il" })]
+    [KeptMemberInAssembly("library.dll", "Mono.Linker.Tests.Cases.Advanced.Dependencies.KeptGuarded", "Run()")]
     class TypeCheckRemoval
     {
         public static void Main()
@@ -23,6 +26,9 @@ namespace Mono.Linker.Tests.Cases.Advanced
 
             TypeCheckRemovalInExceptionFilter.Test();
             TypeCheckGuardedCode.Test(null);
+#if IL_ASSEMBLY_AVAILABLE
+            Mono.Linker.Tests.Cases.Advanced.Dependencies.TypeCheckRemovalIL.CgtUnWithFailingTypeCheckAsRightOperand(new object());
+#endif
         }
 
         [Kept]

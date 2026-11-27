@@ -1486,6 +1486,10 @@ namespace Mono.Linker.Steps
                 if (index < 2)
                     return false;
 
+                // A failing type check is folded to null without removing its operand, so the left operand isn't the previous instruction
+                if (Instructions[index - 1].OpCode.Code == Code.Isinst && FoldedInstructions[index - 1] != Instructions[index - 1])
+                    return false;
+
                 return GetConstantValue(FoldedInstructions[index - 2], out left) &&
                     GetConstantValue(FoldedInstructions[index - 1], out right);
             }
