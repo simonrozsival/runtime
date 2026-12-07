@@ -56,13 +56,9 @@ static class Cli
             {
                 "status" => Status(),
                 "update-main" => Publish(),
-                "seed-worktree" => Seed(s_positional.Count > 0 ? s_positional[0] : s_cwd),
-                "start-worktree" => New(),
+                "seed-worktree" => SeedWorktree(),
                 "build-worktree" => BuildCommand(),
-                "prune" => Prune(int.Parse(Opt("keep") ?? "2")),
-                "run-with-slot" => RunWithSlot(),
-                "relocate" => RelocateCommand(),
-                "record-caches" => RecordCaches(),
+                "relocate" => RelocateCommand(), // internal: used by test-baseline-build.sh
                 _ => Fail($"unknown command '{args[0]}'"),
             };
         }
@@ -75,16 +71,10 @@ static class Cli
     static void PrintUsage() => Console.WriteLine("""
         usage: baseline-build.sh <command> [options]
 
-          status                         Show snapshots, builder and lock state.
-          update-main                    Build <remote>/main (or <ref>) in the shared builder and publish a
-            [--commit <ref>] [--wait]    snapshot. Single-flight: exits immediately if one is running,
-            [--force] [--background]     unless --wait. --force retries a commit whose build failed before.
-            [--clean]                    --clean deletes the builder's artifacts/ first (a failed incremental
-                                         build is retried from clean automatically).
-          start-worktree <path>          Create a worktree at the newest snapshot's commit and seed it.
-            [--branch <name>]
-          seed-worktree [<worktree>]     Seed an existing worktree from the closest snapshot.
-            [--force] [--snapshot <id>]
+          seed-worktree [<path>]         Seed a worktree (default: the current one) from the closest snapshot.
+            [--branch <name>]            If <path> doesn't exist, first create a worktree there at the
+            [--force] [--snapshot <id>]  newest snapshot's commit (detached, or on a new --branch).
+                                         --force replaces an existing artifacts/.
           build-worktree                 Run ./build.sh in the current worktree with the seeded profile's
             [--restore|--no-restore]     arguments (or the given ones), holding the worktree lock and a
             [--dry-run]                  heavy-build slot. Adds -build (skipping restore) only when a
@@ -95,27 +85,29 @@ static class Cli
                                          after a seed always restores. A -build run that fails with a
                                          restore error is retried once with restore. --dry-run only prints
                                          the decision.
-          run-with-slot [--slots <n>]    Run a command while holding one of n machine-wide heavy-build slots.
-            -- <cmd...>
-          prune [--keep <n>]             Delete old snapshots that are not in use (default keep 2).
-          record-caches <id> <binlog>    Record a snapshot's path-dependent MSBuild hash-cache inputs from a
-            [<root>]                     Build.binlog of a full build at the same commit (built at <root>).
+          status                         Show snapshots, builder and lock state.
+          update-main                    Build <remote>/main (or <ref>) in the shared builder, publish a
+            [--commit <ref>] [--wait]    snapshot and delete old unused ones (--keep, default 2). Normally
+            [--force] [--background]     started automatically in the background (see
+            [--clean] [--keep <n>]       BASELINE_BUILD_REFRESH_HOURS). Single-flight: exits immediately if
+                                         one is running, unless --wait. --force retries a commit whose build
+                                         failed before. --clean deletes the builder's artifacts/ first (a
+                                         failed incremental build is retried from clean automatically).
 
         common options:
           --profile <name>   Build profile: chk (default) = clr+libs+host -c release -rc checked,
                              rel = clr+libs+host -c release.
           --remote <name>    Git remote for dotnet/runtime (default: auto-detected, else origin).
-          --no-refresh       Don't start a background update-main from seed-worktree, start-worktree or
-                             build-worktree.
+          --no-refresh       Don't start a background update-main from seed-worktree or build-worktree.
 
         environment:
           BASELINE_BUILD_ROOT    Shared state directory (default ~/.dotnet-runtime).
-          BASELINE_BUILD_SLOTS   Heavy-build slot count for run-with-slot, build-worktree and update-main
+          BASELINE_BUILD_SLOTS   Heavy-build slot count for build-worktree and update-main
                                  (default: cores / 8, min 1).
           BASELINE_BUILD_REFRESH_HOURS
-                                 seed-worktree, start-worktree and build-worktree start a background
-                                 update-main once the baseline is this many hours old (default 12;
-                                 0 disables). A refresh that does not publish is retried after 2 hours.
+                                 seed-worktree and build-worktree start a background update-main once
+                                 the baseline is this many hours old (default 12; 0 disables). A
+                                 refresh that does not publish is retried after 2 hours.
         """);
 
     static void ParseOptions(ReadOnlySpan<string> args)
@@ -507,17 +499,19 @@ static class Cli
 
     // ---------------------------------------------------------------- seed / new
 
-    static int New()
+    // seed-worktree [<path>]: seeds an existing worktree, or first creates one at the newest
+    // snapshot's commit when <path> does not exist yet.
+    static int SeedWorktree()
     {
-        if (s_positional.Count != 1)
-        {
-            throw new ToolException("usage: new <path> [--branch <name>]");
-        }
+        string path = Path.GetFullPath(s_positional.Count > 0 ? s_positional[0] : s_cwd, s_cwd);
+        return Directory.Exists(path) ? Seed(path) : CreateWorktree(path);
+    }
 
+    static int CreateWorktree(string path)
+    {
         var p = GetProfile();
-        string repo = FindRepo(s_cwd) ?? throw new ToolException("run 'start-worktree' from inside a dotnet/runtime clone");
+        string repo = FindRepo(s_cwd) ?? throw new ToolException("run 'seed-worktree <new path>' from inside a dotnet/runtime clone");
         var snap = ListSnapshots(p).FirstOrDefault() ?? PublishFirstSnapshot(p);
-        string path = Path.GetFullPath(s_positional[0], s_cwd);
         Log($"creating worktree {path} at snapshot {snap.Id}");
         if (RunQuiet(repo, "git", "cat-file", "-e", snap.Commit + "^{commit}") != 0)
         {
@@ -1050,20 +1044,6 @@ static class Cli
     }
 
     // Backfills a snapshot's hash-cache record from a binlog of a full build at any root.
-    static int RecordCaches()
-    {
-        if (s_positional.Count < 2)
-        {
-            return Fail("usage: record-caches <snapshot-id> <Build.binlog> [<root the binlog was built at>]");
-        }
-
-        var snap = ListSnapshots(GetProfile()).FirstOrDefault(s => s.Id == s_positional[0]) ?? throw new ToolException($"snapshot {s_positional[0]} not found");
-        string binlog = Path.GetFullPath(s_positional[1], s_cwd);
-        var (hashes, assets) = BuildCaches.Extract(binlog, Path.Combine(snap.Dir, BuildCaches.FileName), s_positional.Count > 2 ? s_positional[2] : null);
-        Log($"recorded {hashes} hash caches and {assets} assets caches into {snap.Id}");
-        return 0;
-    }
-
     static int RelocateCommand()
     {
         if (s_positional.Count != 3)
@@ -1076,13 +1056,6 @@ static class Cli
     }
 
     // ---------------------------------------------------------------- prune
-
-    static int Prune(int keep)
-    {
-        var p = GetProfile();
-        PruneSnapshots(p, keep, builderLockHeld: false);
-        return 0;
-    }
 
     static void PruneSnapshots(Profile p, int keep, bool builderLockHeld)
     {
@@ -1123,7 +1096,7 @@ static class Cli
 
     static string SlotPath(int i) => Path.Combine(s_root, "locks", $"slot-{i}.lock");
 
-    // Set for every child of a slot holder, so a nested 'run-with-slot' or 'build-worktree' does not wait for a second slot
+    // Set for every child of a slot holder, so a nested build-worktree or update-main does not wait for a second slot
     // (with one slot, that would deadlock).
     const string SlotHeldVariable = "BASELINE_BUILD_SLOT_HELD";
 
@@ -1153,27 +1126,6 @@ static class Cli
 
             Thread.Sleep(2000);
         }
-    }
-
-    static int RunWithSlot()
-    {
-        if (s_passthrough.Count == 0)
-        {
-            throw new ToolException("usage: run [--slots <n>] -- <command> [args...]");
-        }
-
-        using var slot = AcquireSlot(DefaultSlots());
-        var psi = new ProcessStartInfo(s_passthrough[0]) { WorkingDirectory = s_cwd, UseShellExecute = false };
-        foreach (var a in s_passthrough.Skip(1))
-        {
-            psi.ArgumentList.Add(a);
-        }
-
-        psi.Environment[SlotHeldVariable] = "1";
-
-        using var proc = Process.Start(psi)!;
-        proc.WaitForExit();
-        return proc.ExitCode;
     }
 
     // ---------------------------------------------------------------- helpers

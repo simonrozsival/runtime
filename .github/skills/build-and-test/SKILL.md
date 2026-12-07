@@ -58,8 +58,8 @@ For System.Private.CoreLib changes, use `-rc checked` instead of `-rc release` f
 
 **Shared baseline snapshots (local machines only).** If `.github/skills/baseline-build/baseline-build.sh status`
 lists a snapshot for a profile that covers your component, seed from it instead of building the baseline. Use the
-[`baseline-build`](../baseline-build/SKILL.md) skill: `baseline-build.sh start-worktree <path>` (or `seed-worktree` in an existing worktree
-close to the snapshot commit), then `baseline-build.sh build-worktree` instead of `./build.sh` for full builds. This takes about a
+[`baseline-build`](../baseline-build/SKILL.md) skill: `baseline-build.sh seed-worktree` (in the current worktree, which should be close to the
+snapshot commit, or with a new `<path>` to create one), then `baseline-build.sh build-worktree` instead of `./build.sh` for full builds. This takes about a
 minute rather than 10-40, and it serializes builds per worktree and across agents. Under CCA, or when no snapshot
 exists, build the baseline as shown above.
 

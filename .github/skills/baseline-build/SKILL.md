@@ -73,31 +73,30 @@ All commands go through the wrapper. Use the same profile arguments the snapshot
 
 ## Usage
 
+Three commands cover the agent workflow; `update-main` normally runs by itself in the background.
+
 ```bash
 S=.github/skills/baseline-build/baseline-build.sh
 
-# New worktree at the newest snapshot's commit, seeded and ready:
-$S start-worktree ../my-feature --branch my-feature
-cd ../my-feature && $S build-worktree   # = ./build.sh clr+libs+host -c release -rc checked -build
+# Seed the current worktree from the closest snapshot. It should be close to a snapshot commit.
+$S seed-worktree [--force] [--snapshot <id>]
+# Or create a new worktree at the newest snapshot's commit and seed it:
+$S seed-worktree ../my-feature --branch my-feature
 
+# Build. Without arguments this is ./build.sh clr+libs+host -c release -rc checked -build.
 # Other build.sh arguments go after --; restore is still decided automatically.
 # If you pass an action yourself (-restore, -build, -rebuild, -clean, ...), it is used as-is.
+$S build-worktree
 $S build-worktree -- clr.runtime+libs -c release -rc checked
-$S build-worktree --restore       # force a restore
+$S build-worktree --restore      # force a restore
 
-# Or seed an existing worktree. It should be close to a snapshot commit;
-# the closest snapshot is chosen.
-$S seed-worktree [<worktree>] [--force] [--snapshot <id>]
+$S status                        # snapshots, builder, in-progress update, busy slots, refresh due
 
-$S status                        # snapshots, builder, in-progress publish, busy slots, refresh due
-$S update-main [--wait]          # build latest main into a new snapshot (single-flight)
-$S update-main --clean           # same, but delete the builder's artifacts/ and build from scratch
-$S record-caches <id> <binlog> [<root>]  # backfill a snapshot's hash-cache record
-$S prune [--keep 2]              # delete old snapshots that are not in use
-$S run-with-slot -- ./build.sh   # run a heavy build in one of N machine-wide slots
+# Rarely needed by hand: build latest main into a new snapshot and prune old unused ones.
+$S update-main [--wait] [--clean] [--keep 2]
 ```
 
-Prefer `start-worktree`, or branch new work from a snapshot commit:
+When seeding an existing worktree, branch it from a snapshot commit:
 `git switch -c x $(jq -r .commit ~/.dotnet-runtime/snapshots/osx-arm64-chk/*/manifest.json | tail -1)`.
 The further the worktree is from the snapshot, the more the first build recompiles. A day of
 `main` commits is roughly 5-8 minutes of rebuild.
@@ -106,10 +105,10 @@ The further the worktree is from the snapshot, the more the first build recompil
 
 - **update-main is single-flight** per profile through an exclusive file lock. A concurrent `update-main`
   returns immediately unless `--wait` is passed.
-- If no snapshot exists, `seed-worktree` and `start-worktree` run `update-main --wait`, so a cold-start stampede triggers
+- If no snapshot exists, `seed-worktree` runs `update-main --wait`, so a cold-start stampede triggers
   one build that everyone waits for.
 - **The baseline advances itself.** Once the baseline is `BASELINE_BUILD_REFRESH_HOURS` (default
-  12, 0 disables) old, the next `seed-worktree`, `start-worktree` or `build-worktree` starts a background `update-main` of the
+  12, 0 disables) old, the next `seed-worktree` or `build-worktree` starts a background `update-main` of the
   latest `main`. Age is measured from the publish of the newest snapshot, or from the last publish
   that found `main` unchanged. In practice the day's first command advances it, and it stays warm
   for the rest of the day. `build-worktree` starts it after its own build finishes. Callers never wait;
@@ -118,21 +117,21 @@ The further the worktree is from the snapshot, the more the first build recompil
   agent shell that started it. If it does not publish, it is retried after 2 hours rather than on
   every command. `status` shows when the next refresh is due; `--no-refresh` suppresses it for
   one command.
-- Seeding holds a shared lease on the snapshot while cloning. `prune` only deletes snapshots it can
-  lock exclusively.
+- Seeding holds a shared lease on the snapshot while cloning. `update-main` only prunes snapshots
+  it can lock exclusively.
 - Snapshots are published atomically: they are built in a temporary directory and then renamed.
   Publishes are incremental from the previous snapshot's build. If an incremental build fails, it is
   retried once from clean; a clean failure is remembered and not retried until `update-main --force` or
   `update-main --clean`.
-- **One command per worktree.** `build-worktree` and `seed-worktree` (and so `start-worktree`) take an exclusive lock in the
+- **One command per worktree.** `build-worktree` and `seed-worktree` take an exclusive lock in the
   worktree's git directory, so two agents or shells sharing a worktree run one at a time. Concurrent
   restores in one worktree corrupt shared NuGet intermediates (for example the CoreCLR tools'
   `obj/`). A plain `./build.sh` doesn't take the lock; don't run one alongside `build-worktree` in the same
   worktree.
-- **Heavy-build slots.** `build-worktree`, `update-main` and `run-with-slot` limit concurrent heavy builds to
+- **Heavy-build slots.** `build-worktree` and `update-main` limit concurrent heavy builds to
   `BASELINE_BUILD_SLOTS` (default: cores / 8, at least 1) so parallel agents do not thrash the
-  machine. A command started under a slot (for example `run-with-slot -- baseline-build.sh build-worktree`, or a
-  `build.sh` that calls back into the tool) reuses it instead of waiting for a second one. A
+  machine. A command started
+  under a slot that calls back into the tool reuses it instead of waiting for a second one. A
   background refresh `update-main` takes its own slot.
 
 Locks use OS file locks (`flock` on Unix), so a crashed process never leaves a stale lock.
@@ -149,10 +148,6 @@ Locks use OS file locks (`flock` on Unix), so a crashed process never leaves a s
   - The native build scripts rerun CMake configure every time.
 
   Fixing these is tracked separately; with them, a no-op build takes 25-32 seconds.
-- Snapshots published before hash-cache recording have no `build-caches.json.gz`, so managed
-  projects recompile once after seeding. Backfill a snapshot with
-  `$S record-caches <snapshot-id> <Build.binlog> [<root>]`, using a binlog from a full build at the
-  same commit.
 - Precompiled headers embed absolute header paths, so `seed-worktree` recompiles them in place (a few
   seconds) and keeps their timestamps. Without that, the first edit to a `.cpp` in a PCH target
   fails with `redefinition of ...` errors.
