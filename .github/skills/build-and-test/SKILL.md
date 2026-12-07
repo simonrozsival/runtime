@@ -58,15 +58,15 @@ For System.Private.CoreLib changes, use `-rc checked` instead of `-rc release` f
 
 **Shared baseline snapshots (local machines only).** If `.github/skills/baseline-build/baseline-build.sh status`
 lists a snapshot for a profile that covers your component, seed from it instead of building the baseline. Use the
-[`baseline-build`](../baseline-build/SKILL.md) skill: `baseline-build.sh new <path>` (or `seed` in an existing worktree
-close to the snapshot commit), then `baseline-build.sh build` instead of `./build.sh` for full builds. This takes about a
+[`baseline-build`](../baseline-build/SKILL.md) skill: `baseline-build.sh start-worktree <path>` (or `seed-worktree` in an existing worktree
+close to the snapshot commit), then `baseline-build.sh build-worktree` instead of `./build.sh` for full builds. This takes about a
 minute rather than 10-40, and it serializes builds per worktree and across agents. Under CCA, or when no snapshot
 exists, build the baseline as shown above.
 
 | Component | Profile | Notes |
 |-----------|---------|-------|
 | Libraries, Tools | `rel` | Libraries are Release: pass `-c Release` to `dotnet build` / `dotnet test` |
-| CoreCLR | `chk` | Runtime is Checked, libraries Release; use `-rc checked` (e.g. `build -- clr.runtime -rc checked`) |
+| CoreCLR | `chk` | Runtime is Checked, libraries Release; use `-rc checked` (e.g. `build-worktree -- clr.runtime -rc checked`) |
 | Host | `rel` | Covers `clr+libs+host -rc release -lc release` |
 | Runtime Tests | `chk` | Covers `clr+libs -lc release -rc checked` |
 | Mono, WASM/WASI, Build Tasks | none | Use the commands above |

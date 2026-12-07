@@ -30,11 +30,11 @@ Seeding a worktree:
 On macOS a seed takes about 30 seconds. After that, an incremental build only rebuilds what
 differs. At the snapshot commit, the first build compiles nothing.
 
-Build with `baseline-build.sh build` rather than `./build.sh` directly. It runs `./build.sh` with
+Build with `baseline-build.sh build-worktree` rather than `./build.sh` directly. It runs `./build.sh` with
 the seeded profile's arguments while holding the worktree lock and a heavy-build slot (see
 [Concurrency](#concurrency)), and adds `-build` to skip NuGet restore when that is provably safe.
 
-After each restore that `build` runs, it records a fingerprint of everything that can change the
+After each restore that `build-worktree` runs, it records a fingerprint of everything that can change the
 restore result, together with the restore outputs:
 
 - the build arguments and `HEAD`;
@@ -49,15 +49,15 @@ restore result, together with the restore outputs:
   `artifacts/obj`, and every package directory listed in a `project.nuget.cache`.
 
 Restore is skipped only if the current fingerprint matches the record exactly. Anything missing,
-unreadable or different causes a restore, and `build` logs why. The record is not written if any
+unreadable or different causes a restore, and `build-worktree` logs why. The record is not written if any
 input changed while restoring or if a restored package is missing. There is one record per set of
 build arguments. A restore with other arguments, or a plain `./build.sh`, rewrites the restore
-outputs and so invalidates the other records. The first `build` after a seed always restores
+outputs and so invalidates the other records. The first `build-worktree` after a seed always restores
 (about 15-25 seconds). If a `-build` run fails with a restore error (`NETSDK1004`, `NU1xxx`), it is
 retried once with restore. `--restore` forces a restore, `--no-restore` skips it unconditionally,
 and `--dry-run` only prints the decision.
 
-`build` also reads the WASM tool versions (`emscripten-version.txt`, `wasmtime-version.txt`,
+`build-worktree` also reads the WASM tool versions (`emscripten-version.txt`, `wasmtime-version.txt`,
 `wasi-sdk-version.txt`) once and passes them, along with `DOTNET_WASM_TOOL_CACHE_DIR`, as
 environment variables. Otherwise `eng/wasm/WasmToolCache.props` reads those files in each of the
 ~2,000 project evaluations. MSBuild doesn't cache property-function file reads, and with endpoint
@@ -77,42 +77,42 @@ All commands go through the wrapper. Use the same profile arguments the snapshot
 S=.github/skills/baseline-build/baseline-build.sh
 
 # New worktree at the newest snapshot's commit, seeded and ready:
-$S new ../my-feature --branch my-feature
-cd ../my-feature && $S build   # = ./build.sh clr+libs+host -c release -rc checked -build
+$S start-worktree ../my-feature --branch my-feature
+cd ../my-feature && $S build-worktree   # = ./build.sh clr+libs+host -c release -rc checked -build
 
 # Other build.sh arguments go after --; restore is still decided automatically.
 # If you pass an action yourself (-restore, -build, -rebuild, -clean, ...), it is used as-is.
-$S build -- clr.runtime+libs -c release -rc checked
-$S build --restore             # force a restore
+$S build-worktree -- clr.runtime+libs -c release -rc checked
+$S build-worktree --restore       # force a restore
 
 # Or seed an existing worktree. It should be close to a snapshot commit;
 # the closest snapshot is chosen.
-$S seed [<worktree>] [--force] [--snapshot <id>]
+$S seed-worktree [<worktree>] [--force] [--snapshot <id>]
 
-$S status                 # snapshots, builder, in-progress publish, busy slots, refresh due
-$S publish [--wait]       # build latest main into a new snapshot (single-flight)
-$S publish --clean        # same, but delete the builder's artifacts/ and build from scratch
+$S status                        # snapshots, builder, in-progress publish, busy slots, refresh due
+$S update-main [--wait]          # build latest main into a new snapshot (single-flight)
+$S update-main --clean           # same, but delete the builder's artifacts/ and build from scratch
 $S record-caches <id> <binlog> [<root>]  # backfill a snapshot's hash-cache record
-$S prune [--keep 2]       # delete old snapshots that are not in use
-$S run -- ./build.sh ...  # run a heavy build in one of N machine-wide slots
+$S prune [--keep 2]              # delete old snapshots that are not in use
+$S run-with-slot -- ./build.sh   # run a heavy build in one of N machine-wide slots
 ```
 
-Prefer `new`, or branch new work from a snapshot commit:
+Prefer `start-worktree`, or branch new work from a snapshot commit:
 `git switch -c x $(jq -r .commit ~/.dotnet-runtime/snapshots/osx-arm64-chk/*/manifest.json | tail -1)`.
 The further the worktree is from the snapshot, the more the first build recompiles. A day of
 `main` commits is roughly 5-8 minutes of rebuild.
 
 ## Concurrency
 
-- **publish is single-flight** per profile through an exclusive file lock. A concurrent `publish`
+- **update-main is single-flight** per profile through an exclusive file lock. A concurrent `update-main`
   returns immediately unless `--wait` is passed.
-- If no snapshot exists, `seed` and `new` run `publish --wait`, so a cold-start stampede triggers
+- If no snapshot exists, `seed-worktree` and `start-worktree` run `update-main --wait`, so a cold-start stampede triggers
   one build that everyone waits for.
 - **The baseline advances itself.** Once the baseline is `BASELINE_BUILD_REFRESH_HOURS` (default
-  12, 0 disables) old, the next `seed`, `new` or `build` starts a background `publish` of the
+  12, 0 disables) old, the next `seed-worktree`, `start-worktree` or `build-worktree` starts a background `update-main` of the
   latest `main`. Age is measured from the publish of the newest snapshot, or from the last publish
   that found `main` unchanged. In practice the day's first command advances it, and it stays warm
-  for the rest of the day. `build` starts it after its own build finishes. Callers never wait;
+  for the rest of the day. `build-worktree` starts it after its own build finishes. Callers never wait;
   they keep using the existing snapshot until the new one is published (an incremental build of a
   day of `main` took 7-8 minutes here). The publish runs in its own process group, so it survives the
   agent shell that started it. If it does not publish, it is retried after 2 hours rather than on
@@ -122,26 +122,26 @@ The further the worktree is from the snapshot, the more the first build recompil
   lock exclusively.
 - Snapshots are published atomically: they are built in a temporary directory and then renamed.
   Publishes are incremental from the previous snapshot's build. If an incremental build fails, it is
-  retried once from clean; a clean failure is remembered and not retried until `publish --force` or
-  `publish --clean`.
-- **One command per worktree.** `build` and `seed` (and so `new`) take an exclusive lock in the
+  retried once from clean; a clean failure is remembered and not retried until `update-main --force` or
+  `update-main --clean`.
+- **One command per worktree.** `build-worktree` and `seed-worktree` (and so `start-worktree`) take an exclusive lock in the
   worktree's git directory, so two agents or shells sharing a worktree run one at a time. Concurrent
   restores in one worktree corrupt shared NuGet intermediates (for example the CoreCLR tools'
-  `obj/`). A plain `./build.sh` doesn't take the lock; don't run one alongside `build` in the same
+  `obj/`). A plain `./build.sh` doesn't take the lock; don't run one alongside `build-worktree` in the same
   worktree.
-- **Heavy-build slots.** `build`, `publish` and `run` limit concurrent heavy builds to
+- **Heavy-build slots.** `build-worktree`, `update-main` and `run-with-slot` limit concurrent heavy builds to
   `BASELINE_BUILD_SLOTS` (default: cores / 8, at least 1) so parallel agents do not thrash the
-  machine. A command started under a slot (for example `run -- baseline-build.sh build`, or a
+  machine. A command started under a slot (for example `run-with-slot -- baseline-build.sh build-worktree`, or a
   `build.sh` that calls back into the tool) reuses it instead of waiting for a second one. A
-  background refresh `publish` takes its own slot.
+  background refresh `update-main` takes its own slot.
 
 Locks use OS file locks (`flock` on Unix), so a crashed process never leaves a stale lock.
 
 ## Caveats
 
 - On a loaded machine, a no-op build of an unpatched `main` worktree takes about 45 seconds with
-  `build`, versus 65-90 seconds before `build` passed the WASM tool versions through the
-  environment. Most of the remaining time comes from things `build` can't change:
+  `build-worktree`, versus 65-90 seconds before `build-worktree` passed the WASM tool versions through the
+  environment. Most of the remaining time comes from things `build-worktree` can't change:
   - `src/installer/tests/hostpretest.proj` always runs a nested restore of the CoreCLR shared
     framework project, about 10 seconds, even with `-build`.
   - `eng/Versions.props` reads `global.json` and `WasmToolCache.props` reads `.git` in every
@@ -153,7 +153,7 @@ Locks use OS file locks (`flock` on Unix), so a crashed process never leaves a s
   projects recompile once after seeding. Backfill a snapshot with
   `$S record-caches <snapshot-id> <Build.binlog> [<root>]`, using a binlog from a full build at the
   same commit.
-- Precompiled headers embed absolute header paths, so `seed` recompiles them in place (a few
+- Precompiled headers embed absolute header paths, so `seed-worktree` recompiles them in place (a few
   seconds) and keeps their timestamps. Without that, the first edit to a `.cpp` in a PCH target
   fails with `redefinition of ...` errors.
 - Native objects that were not rebuilt keep the builder's source paths in their debug info.
@@ -163,7 +163,7 @@ Locks use OS file locks (`flock` on Unix), so a crashed process never leaves a s
 - Only macOS has been validated. macOS clones whole trees with `clonefile(2)`. Linux uses `cp --reflink=auto`; Windows uses `robocopy`, which
   makes a full copy unless the volume is ReFS or a Dev Drive. Both platforms are untested.
 - To have the baseline ready before the first command of the day, schedule
-  `baseline-build.sh publish` with launchd or cron, for example at 06:00.
+  `baseline-build.sh update-main` with launchd or cron, for example at 06:00.
 
 ## Tests
 

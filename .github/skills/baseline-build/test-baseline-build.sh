@@ -60,7 +60,7 @@ EOF
 
 export FAKE_GLOBAL_INFLIGHT="$T/inflight"
 bb() { local wt="$1" cmd="$2"; shift 2; (cd "$wt" && "$TOOL" "$cmd" --no-refresh "$@"); }
-build() { local wt="$1"; shift; bb "$wt" build "$@" -- -subset fake > "$T/last.log" 2>&1; }
+build() { local wt="$1"; shift; bb "$wt" build-worktree "$@" -- -subset fake > "$T/last.log" 2>&1; }
 restored() { [[ "$(tail -1 "$1/artifacts/calls.log")" == *-restore* ]]; }
 max_col() { awk -v c="$2" 'BEGIN{m=0} $c>m{m=$c} END{print m}' "$1"; }
 
@@ -92,7 +92,7 @@ if want restore; then
     build "$R"; check "a missing package restores" 'restored "$R"'
     touch "$R/.dotnet/sdk/9.9.9/new.dll"
     build "$R"; check "an SDK change restores" 'restored "$R"'
-    bb "$R" build -- -subset other > "$T/last.log" 2>&1; check "different build args restore" 'restored "$R"'
+    bb "$R" build-worktree -- -subset other > "$T/last.log" 2>&1; check "different build args restore" 'restored "$R"'
     build "$R"; check "restoring with other args invalidates the first record" 'restored "$R"'
     FAKE_EDIT_DURING_RESTORE=1 build "$R" --restore
     check "inputs edited during restore are not recorded" 'grep -q "not recording restore state" "$T/last.log"'
@@ -100,7 +100,7 @@ if want restore; then
     FAKE_EXIT=1 build "$R" --restore
     build "$R"; check "a failed restore is not recorded" 'restored "$R"'
     n=$(wc -l < "$R/artifacts/calls.log")
-    bb "$R" build --dry-run -- -subset fake > "$T/last.log" 2>&1
+    bb "$R" build-worktree --dry-run -- -subset fake > "$T/last.log" 2>&1
     check "--dry-run reports the decision without building" 'grep -q "skipping restore" "$T/last.log" && [[ $(wc -l < "$R/artifacts/calls.log") -eq $n ]]'
     build "$R" --no-restore; check "--no-restore skips restore" '! restored "$R"'
     rm -rf "$R/.dotnet/sdk/9.9.9"
@@ -123,13 +123,13 @@ if want lock; then
     BASELINE_BUILD_SLOTS=2 build "$A" & BASELINE_BUILD_SLOTS=2 build "$B" & wait
     check "two slots let two worktrees build concurrently" '[[ $(cat "$A/artifacts/concurrency.log" "$B/artifacts/concurrency.log" | max_col /dev/stdin 2) -eq 2 ]]'
 
-    (cd "$A" && BASELINE_BUILD_SLOTS=1 "$TOOL" run -- "$TOOL" build --no-refresh -- -subset fake > "$T/last.log" 2>&1)
-    check "a build nested in 'run' reuses the slot instead of deadlocking" '[[ $? -eq 0 ]]'
+    (cd "$A" && BASELINE_BUILD_SLOTS=1 "$TOOL" run-with-slot -- "$TOOL" build-worktree --no-refresh -- -subset fake > "$T/last.log" 2>&1)
+    check "a build nested in 'run-with-slot' reuses the slot instead of deadlocking" '[[ $? -eq 0 ]]'
 
-    (cd "$A" && BASELINE_BUILD_SLOTS=1 "$TOOL" run -- sleep 4) &
+    (cd "$A" && BASELINE_BUILD_SLOTS=1 "$TOOL" run-with-slot -- sleep 4) &
     sleep 2
     start=$SECONDS; BASELINE_BUILD_SLOTS=1 build "$B"; waited=$((SECONDS - start)); wait
-    check "a build waits for a slot held by 'run' (waited ${waited}s)" '[[ $waited -ge 1 ]]'
+    check "a build waits for a slot held by 'run-with-slot' (waited ${waited}s)" '[[ $waited -ge 1 ]]'
     unset FAKE_SLEEP
 fi
 

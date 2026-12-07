@@ -55,12 +55,12 @@ static class Cli
             return args[0] switch
             {
                 "status" => Status(),
-                "publish" => Publish(),
-                "seed" => Seed(s_positional.Count > 0 ? s_positional[0] : s_cwd),
-                "new" => New(),
-                "build" => BuildCommand(),
+                "update-main" => Publish(),
+                "seed-worktree" => Seed(s_positional.Count > 0 ? s_positional[0] : s_cwd),
+                "start-worktree" => New(),
+                "build-worktree" => BuildCommand(),
                 "prune" => Prune(int.Parse(Opt("keep") ?? "2")),
-                "run" => RunWithSlot(),
+                "run-with-slot" => RunWithSlot(),
                 "relocate" => RelocateCommand(),
                 "record-caches" => RecordCaches(),
                 _ => Fail($"unknown command '{args[0]}'"),
@@ -76,42 +76,46 @@ static class Cli
         usage: baseline-build.sh <command> [options]
 
           status                         Show snapshots, builder and lock state.
-          publish [--commit <ref>]       Build <remote>/main (or <ref>) in the shared builder and publish a
-                  [--wait] [--force]     snapshot. Single-flight: exits immediately if a publish is running,
-                  [--background]         unless --wait. --force retries a commit whose build failed before.
-                  [--clean]              --clean deletes the builder's artifacts/ first (a failed incremental
+          update-main                    Build <remote>/main (or <ref>) in the shared builder and publish a
+            [--commit <ref>] [--wait]    snapshot. Single-flight: exits immediately if one is running,
+            [--force] [--background]     unless --wait. --force retries a commit whose build failed before.
+            [--clean]                    --clean deletes the builder's artifacts/ first (a failed incremental
                                          build is retried from clean automatically).
-          new <path> [--branch <name>]   Create a worktree at the newest snapshot's commit and seed it.
-          seed [<worktree>] [--force]    Seed an existing worktree from the closest snapshot.
-               [--snapshot <id>]
-          build [--restore|--no-restore] Run ./build.sh in the current worktree with the seeded profile's
-                [-- <build.sh args>]     arguments (or the given ones), holding the worktree lock and a
-                                         heavy-build slot. Adds -build (skipping restore) only when a
-                                         strict fingerprint of restore inputs (build args, every non-source
+          start-worktree <path>          Create a worktree at the newest snapshot's commit and seed it.
+            [--branch <name>]
+          seed-worktree [<worktree>]     Seed an existing worktree from the closest snapshot.
+            [--force] [--snapshot <id>]
+          build-worktree                 Run ./build.sh in the current worktree with the seeded profile's
+            [--restore|--no-restore]     arguments (or the given ones), holding the worktree lock and a
+            [--dry-run]                  heavy-build slot. Adds -build (skipping restore) only when a
+            [-- <build.sh args>]         strict fingerprint of restore inputs (build args, every non-source
                                          file, environment, SDK, NuGet config) and of the restore outputs
                                          and restored packages matches the record of the last successful
-                                         restore by 'build'; otherwise restores. The first build after a
-                                         seed always restores. A -build run that fails with a restore
-                                         error is retried once with restore. --dry-run only prints the
-                                         decision.
-          record-caches <id> <binlog>    Record a snapshot's path-dependent MSBuild hash-cache inputs from a
-                        [<root>]         Build.binlog of a full build at the same commit (built at <root>).
+                                         restore by build-worktree; otherwise restores. The first build
+                                         after a seed always restores. A -build run that fails with a
+                                         restore error is retried once with restore. --dry-run only prints
+                                         the decision.
+          run-with-slot [--slots <n>]    Run a command while holding one of n machine-wide heavy-build slots.
+            -- <cmd...>
           prune [--keep <n>]             Delete old snapshots that are not in use (default keep 2).
-          run [--slots <n>] -- <cmd...>  Run a command while holding one of n machine-wide heavy-build slots.
+          record-caches <id> <binlog>    Record a snapshot's path-dependent MSBuild hash-cache inputs from a
+            [<root>]                     Build.binlog of a full build at the same commit (built at <root>).
 
         common options:
           --profile <name>   Build profile: chk (default) = clr+libs+host -c release -rc checked,
                              rel = clr+libs+host -c release.
           --remote <name>    Git remote for dotnet/runtime (default: auto-detected, else origin).
-          --no-refresh       Don't start a background publish from seed, new or build.
+          --no-refresh       Don't start a background update-main from seed-worktree, start-worktree or
+                             build-worktree.
 
         environment:
           BASELINE_BUILD_ROOT    Shared state directory (default ~/.dotnet-runtime).
-          BASELINE_BUILD_SLOTS   Heavy-build slot count for run, build and publish (default: cores / 8, min 1).
+          BASELINE_BUILD_SLOTS   Heavy-build slot count for run-with-slot, build-worktree and update-main
+                                 (default: cores / 8, min 1).
           BASELINE_BUILD_REFRESH_HOURS
-                                 seed, new and build start a background publish of the latest main once
-                                 the baseline is this many hours old (default 12; 0 disables). A refresh
-                                 that does not publish is retried after 2 hours.
+                                 seed-worktree, start-worktree and build-worktree start a background
+                                 update-main once the baseline is this many hours old (default 12;
+                                 0 disables). A refresh that does not publish is retried after 2 hours.
         """);
 
     static void ParseOptions(ReadOnlySpan<string> args)
@@ -259,7 +263,7 @@ static class Cli
             return 0;
         }
 
-        string repo = FindRepo(s_cwd) ?? (Directory.Exists(p.BuilderSrc) ? p.BuilderSrc : throw new ToolException("run 'publish' from inside a dotnet/runtime clone the first time"));
+        string repo = FindRepo(s_cwd) ?? (Directory.Exists(p.BuilderSrc) ? p.BuilderSrc : throw new ToolException("run 'update-main' from inside a dotnet/runtime clone the first time"));
         string remote = Opt("remote") ?? DetectRemote(repo);
         EnsureBuilder(p, repo, remote);
 
@@ -402,7 +406,7 @@ static class Cli
         string? self = Environment.GetEnvironmentVariable("BASELINE_BUILD_SELF");
         if (self is null || !File.Exists(self) || OperatingSystem.IsWindows())
         {
-            Log("cannot start a background publish from here; run 'publish' manually");
+            Log("cannot start a background publish from here; run 'update-main' manually");
             return false;
         }
 
@@ -411,7 +415,7 @@ static class Cli
         var psi = new ProcessStartInfo("/bin/bash") { WorkingDirectory = s_cwd, UseShellExecute = false };
         psi.ArgumentList.Add("-c");
         // set -m gives the job its own process group, so it outlives callers (agent shells) that kill theirs.
-        psi.ArgumentList.Add("set -m; nohup \"$0\" publish --profile \"$1\" >>\"$2\" 2>&1 </dev/null &");
+        psi.ArgumentList.Add("set -m; nohup \"$0\" update-main --profile \"$1\" >>\"$2\" 2>&1 </dev/null &");
         psi.ArgumentList.Add(self);
         psi.ArgumentList.Add(p.Name);
         psi.ArgumentList.Add(log);
@@ -511,7 +515,7 @@ static class Cli
         }
 
         var p = GetProfile();
-        string repo = FindRepo(s_cwd) ?? throw new ToolException("run 'new' from inside a dotnet/runtime clone");
+        string repo = FindRepo(s_cwd) ?? throw new ToolException("run 'start-worktree' from inside a dotnet/runtime clone");
         var snap = ListSnapshots(p).FirstOrDefault() ?? PublishFirstSnapshot(p);
         string path = Path.GetFullPath(s_positional[0], s_cwd);
         Log($"creating worktree {path} at snapshot {snap.Id}");
@@ -668,7 +672,7 @@ static class Cli
 
     static int Build(out string profileName)
     {
-        string wt = FindTopLevel(s_cwd) ?? throw new ToolException("run 'build' from inside a dotnet/runtime worktree");
+        string wt = FindTopLevel(s_cwd) ?? throw new ToolException("run 'build-worktree' from inside a dotnet/runtime worktree");
         string artifacts = Path.Combine(wt, "artifacts");
         string seedInfoPath = Path.Combine(artifacts, ".baseline-build.json");
         var seedInfo = File.Exists(seedInfoPath) ? JsonNode.Parse(File.ReadAllText(seedInfoPath)) : null;
@@ -1119,7 +1123,7 @@ static class Cli
 
     static string SlotPath(int i) => Path.Combine(s_root, "locks", $"slot-{i}.lock");
 
-    // Set for every child of a slot holder, so a nested 'run' or 'build' does not wait for a second slot
+    // Set for every child of a slot holder, so a nested 'run-with-slot' or 'build-worktree' does not wait for a second slot
     // (with one slot, that would deadlock).
     const string SlotHeldVariable = "BASELINE_BUILD_SLOT_HELD";
 
@@ -1358,7 +1362,7 @@ static class Cli
 
 sealed class ToolException(string message) : Exception(message);
 
-// Decides whether 'build' can skip NuGet restore. A fingerprint of everything that can change restore
+// Decides whether 'build-worktree' can skip NuGet restore. A fingerprint of everything that can change restore
 // results (build arguments, the working tree, environment, SDK, NuGet configuration) and of the restore
 // outputs themselves (artifacts/obj restore files, restored package directories) is recorded after a
 // successful restore. Restore is skipped only when the current fingerprint matches the record exactly;
