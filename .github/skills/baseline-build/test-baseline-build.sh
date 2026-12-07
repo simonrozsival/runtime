@@ -1,0 +1,176 @@
+#!/usr/bin/env bash
+# Self-contained tests for baseline-build.cs: worktree locking and heavy-build slots, restore-skip
+# decisions, artifact relocation, and the wrapper's choice of dotnet host. Uses a temporary state root and fake repos with a fake build.sh,
+# so it never touches ~/.dotnet-runtime and runs in about a minute.
+#
+#   .github/skills/baseline-build/test-baseline-build.sh [filter]
+set -uo pipefail
+
+TOOL="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/baseline-build.sh"
+FILTER="${1:-}"
+T="$(mktemp -d "${TMPDIR:-/tmp}/bbtest.XXXXXX")"
+T="$(cd "$T" && pwd -P)"
+trap 'rm -rf "$T"' EXIT
+
+export BASELINE_BUILD_ROOT="$T/root" BASELINE_BUILD_REFRESH_HOURS=0 NUGET_PACKAGES="$T/packages"
+unset BASELINE_BUILD_SLOT_HELD BASELINE_BUILD_SLOTS
+
+pass=0 fail=0
+ok() { echo "  ok: $*"; pass=$((pass + 1)); }
+bad() { echo "  FAIL: $*"; fail=$((fail + 1)); }
+check() { if eval "$2"; then ok "$1"; else bad "$1"; fi; }
+want() { [[ -z "$FILTER" || "$1" == *"$FILTER"* ]]; }
+
+# A fake worktree. Its build.sh records each call, tracks how many builds run concurrently in this
+# worktree and machine-wide, and on -restore writes NuGet-like restore outputs and a package.
+make_repo() {
+    local wt="$1"
+    mkdir -p "$wt/.dotnet/sdk/9.9.9" "$wt/src/lib"
+    git -C "$wt" init -q -b main
+    cat > "$wt/global.json" <<'EOF'
+{ "sdk": { "version": "9.9.9" } }
+EOF
+    echo "<Project />" > "$wt/Directory.Build.props"
+    echo "<Project />" > "$wt/src/lib/lib.csproj"
+    echo "class A {}" > "$wt/src/lib/A.cs"
+    printf 'artifacts/\n.dotnet/\n' > "$wt/.gitignore"
+    cat > "$wt/build.sh" <<'EOF'
+#!/usr/bin/env bash
+wt="$(cd "$(dirname "$0")" && pwd -P)"
+mkdir -p "$wt/artifacts"
+echo "$*" >> "$wt/artifacts/calls.log"
+mkdir -p "$wt/artifacts/.inflight" "$FAKE_GLOBAL_INFLIGHT"
+touch "$wt/artifacts/.inflight/$$" "$FAKE_GLOBAL_INFLIGHT/$$"
+echo "$(ls "$wt/artifacts/.inflight" | wc -l) $(ls "$FAKE_GLOBAL_INFLIGHT" | wc -l)" >> "$wt/artifacts/concurrency.log"
+if [[ " $* " == *" -restore "* ]]; then
+    pkg="$NUGET_PACKAGES/foo/1.0.0"
+    mkdir -p "$pkg" "$wt/artifacts/obj/lib" "$wt/artifacts/toolset"
+    touch "$pkg/foo.1.0.0.nupkg" "$pkg/foo.1.0.0.nupkg.sha512"
+    echo '{}' > "$wt/artifacts/obj/lib/project.assets.json"
+    printf '{"version":2,"success":true,"expectedPackageFiles":["%s"]}' "$pkg/foo.1.0.0.nupkg.sha512" > "$wt/artifacts/obj/lib/project.nuget.cache"
+    [[ -n "${FAKE_EDIT_DURING_RESTORE:-}" ]] && echo "<!-- edited -->" >> "$wt/Directory.Build.props"
+fi
+sleep "${FAKE_SLEEP:-0}"
+rm -f "$wt/artifacts/.inflight/$$" "$FAKE_GLOBAL_INFLIGHT/$$"
+exit "${FAKE_EXIT:-0}"
+EOF
+    chmod +x "$wt/build.sh"
+    git -C "$wt" add -A && git -C "$wt" -c user.name=t -c user.email=t@t commit -qm init
+}
+
+export FAKE_GLOBAL_INFLIGHT="$T/inflight"
+bb() { local wt="$1" cmd="$2"; shift 2; (cd "$wt" && "$TOOL" "$cmd" --no-refresh "$@"); }
+build() { local wt="$1"; shift; bb "$wt" build "$@" -- -subset fake > "$T/last.log" 2>&1; }
+restored() { [[ "$(tail -1 "$1/artifacts/calls.log")" == *-restore* ]]; }
+max_col() { awk -v c="$2" 'BEGIN{m=0} $c>m{m=$c} END{print m}' "$1"; }
+
+echo "compiling..."
+"$TOOL" status > "$T/compile.log" 2>&1 || { cat "$T/compile.log"; exit 1; }
+
+if want restore; then
+    echo "restore decisions"
+    R="$T/r"; make_repo "$R"
+    build "$R"; check "first build restores" 'restored "$R"'
+    build "$R"; check "unchanged build skips restore" '! restored "$R"'
+    echo "class A { int x; }" > "$R/src/lib/A.cs"
+    build "$R"; check "editing a .cs file skips restore" '! restored "$R"'
+    echo "class B {}" > "$R/src/lib/B.cs"
+    build "$R"; check "adding a .cs file restores" 'restored "$R"'
+    build "$R"; check "...and then skips again" '! restored "$R"'
+    echo "<Project><PropertyGroup /></Project>" > "$R/src/lib/lib.csproj"
+    build "$R"; check "editing a .csproj restores" 'restored "$R"'
+    echo "<Project />" > "$R/Directory.Build.local.props"; echo "Directory.Build.local.props" >> "$R/.git/info/exclude"
+    build "$R"; check "adding an ignored props file restores" 'restored "$R"'
+    FAKE_ENV_CHANGE=1 build "$R"; check "an environment change restores" 'restored "$R"'
+    FAKE_ENV_CHANGE=1 build "$R"; check "...and then skips again" '! restored "$R"'
+    build "$R"; check "removing the variable restores" 'restored "$R"'
+    touch -t 202001010000 "$R/artifacts/obj/lib/project.assets.json"
+    build "$R"; check "a rewritten project.assets.json restores" 'restored "$R"'
+    rm "$R/artifacts/obj/lib/project.assets.json"
+    build "$R"; check "a deleted project.assets.json restores" 'restored "$R"'
+    rm "$NUGET_PACKAGES/foo/1.0.0/foo.1.0.0.nupkg.sha512"
+    build "$R"; check "a missing package restores" 'restored "$R"'
+    touch "$R/.dotnet/sdk/9.9.9/new.dll"
+    build "$R"; check "an SDK change restores" 'restored "$R"'
+    bb "$R" build -- -subset other > "$T/last.log" 2>&1; check "different build args restore" 'restored "$R"'
+    build "$R"; check "restoring with other args invalidates the first record" 'restored "$R"'
+    FAKE_EDIT_DURING_RESTORE=1 build "$R" --restore
+    check "inputs edited during restore are not recorded" 'grep -q "not recording restore state" "$T/last.log"'
+    build "$R"; check "...so the next build restores" 'restored "$R"'
+    FAKE_EXIT=1 build "$R" --restore
+    build "$R"; check "a failed restore is not recorded" 'restored "$R"'
+    n=$(wc -l < "$R/artifacts/calls.log")
+    bb "$R" build --dry-run -- -subset fake > "$T/last.log" 2>&1
+    check "--dry-run reports the decision without building" 'grep -q "skipping restore" "$T/last.log" && [[ $(wc -l < "$R/artifacts/calls.log") -eq $n ]]'
+    build "$R" --no-restore; check "--no-restore skips restore" '! restored "$R"'
+    rm -rf "$R/.dotnet/sdk/9.9.9"
+    build "$R"; check "a missing SDK restores (fails closed)" 'restored "$R"'
+fi
+
+if want lock; then
+    echo "locking"
+    A="$T/a"; B="$T/b"; make_repo "$A"; make_repo "$B"
+    export FAKE_SLEEP=2
+    rm -f "$A/artifacts/concurrency.log"
+    build "$A" & build "$A" & build "$A" & wait
+    check "builds in one worktree are serialized" '[[ $(max_col "$A/artifacts/concurrency.log" 1) -eq 1 && $(wc -l < "$A/artifacts/concurrency.log") -eq 3 ]]'
+
+    rm -f "$A/artifacts/concurrency.log" "$B/artifacts/concurrency.log"
+    BASELINE_BUILD_SLOTS=1 build "$A" & BASELINE_BUILD_SLOTS=1 build "$B" & wait
+    check "one slot serializes builds across worktrees" '[[ $(cat "$A/artifacts/concurrency.log" "$B/artifacts/concurrency.log" | max_col /dev/stdin 2) -eq 1 ]]'
+
+    rm -f "$A/artifacts/concurrency.log" "$B/artifacts/concurrency.log"
+    BASELINE_BUILD_SLOTS=2 build "$A" & BASELINE_BUILD_SLOTS=2 build "$B" & wait
+    check "two slots let two worktrees build concurrently" '[[ $(cat "$A/artifacts/concurrency.log" "$B/artifacts/concurrency.log" | max_col /dev/stdin 2) -eq 2 ]]'
+
+    (cd "$A" && BASELINE_BUILD_SLOTS=1 "$TOOL" run -- "$TOOL" build --no-refresh -- -subset fake > "$T/last.log" 2>&1)
+    check "a build nested in 'run' reuses the slot instead of deadlocking" '[[ $? -eq 0 ]]'
+
+    (cd "$A" && BASELINE_BUILD_SLOTS=1 "$TOOL" run -- sleep 4) &
+    sleep 2
+    start=$SECONDS; BASELINE_BUILD_SLOTS=1 build "$B"; waited=$((SECONDS - start)); wait
+    check "a build waits for a slot held by 'run' (waited ${waited}s)" '[[ $waited -ge 1 ]]'
+    unset FAKE_SLEEP
+fi
+
+if want reloc; then
+    echo "relocation"
+    if ! command -v cmake > /dev/null || ! command -v ninja > /dev/null; then
+        echo "  skipped: needs cmake and ninja"
+    else
+        O="$T/old-root"; N="$T/new-root-longer"
+        mkdir -p "$O/src" "$O/shared"
+        echo 'int util(void) { return 1; }' > "$O/shared/util.c"
+        echo 'int util(void); int main(void) { return util() - 1; }' > "$O/src/main.c"
+        cat > "$O/src/CMakeLists.txt" <<'EOF'
+cmake_minimum_required(VERSION 3.20)
+project(reloc C)
+add_executable(hello main.c ${CMAKE_SOURCE_DIR}/../shared/util.c)
+EOF
+        cmake -S "$O/src" -B "$O/artifacts/obj/hello" -G Ninja > "$T/cmake.log" 2>&1 && ninja -C "$O/artifacts/obj/hello" >> "$T/cmake.log" 2>&1
+        check "fixture builds" '[[ -x "$O/artifacts/obj/hello/hello" ]]'
+        cp -Rp "$O" "$N"
+        before=$(stat -f %m "$N/artifacts/obj/hello/build.ninja" 2>/dev/null || stat -c %Y "$N/artifacts/obj/hello/build.ninja")
+        "$TOOL" relocate "$N/artifacts" "$O" "$N" > "$T/reloc.log" 2>&1
+        check "relocate succeeds" '[[ $? -eq 0 ]]'
+        after=$(stat -f %m "$N/artifacts/obj/hello/build.ninja" 2>/dev/null || stat -c %Y "$N/artifacts/obj/hello/build.ninja")
+        check "rewritten files keep their mtime" '[[ "$before" == "$after" ]]'
+        check "no references to the old root remain" '! grep -rqF "$O/" "$N/artifacts" --exclude=hello --exclude="*.o"'
+        check "ninja has no work after relocation" 'ninja -C "$N/artifacts/obj/hello" -n -d explain 2>&1 | tee "$T/ninja.log" | grep -q "no work to do"'
+        echo 'int util(void) { return 0; }' > "$N/shared/util.c"
+        check "an edited source rebuilds at the new root" 'ninja -C "$N/artifacts/obj/hello" -n 2>&1 | grep -q util.c'
+    fi
+fi
+
+if want wrapper; then
+    echo "wrapper"
+    W="$T/wrapper"; make_repo "$W"
+    printf '#!/bin/sh\necho repo-local dotnet >&2; exit 42\n' > "$W/.dotnet/dotnet"; chmod +x "$W/.dotnet/dotnet"
+    check "ignores a repo-local .dotnet first on PATH" '(cd "$W" && PATH="$W/.dotnet:$PATH" "$TOOL" status > "$T/wrapper.log" 2>&1)'
+    rm -f "$BASELINE_BUILD_ROOT"/tool/v-*/dotnet
+    check "recompiles without a repo-local .dotnet" '(cd "$W" && PATH="$W/.dotnet:$PATH" "$TOOL" status > "$T/wrapper.log" 2>&1)'
+    check "records the compiling host" '! grep -q "$W/.dotnet" "$BASELINE_BUILD_ROOT"/tool/v-*/dotnet'
+fi
+
+echo "$pass passed, $fail failed"
+[[ $fail -eq 0 ]]

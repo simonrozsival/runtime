@@ -56,6 +56,21 @@ Pick the row matching the files you will modify:
 
 For System.Private.CoreLib changes, use `-rc checked` instead of `-rc release` for asserts.
 
+**Shared baseline snapshots (local machines only).** If `.github/skills/baseline-build/baseline-build.sh status`
+lists a snapshot for a profile that covers your component, seed from it instead of building the baseline. Use the
+[`baseline-build`](../baseline-build/SKILL.md) skill: `baseline-build.sh new <path>` (or `seed` in an existing worktree
+close to the snapshot commit), then `baseline-build.sh build` instead of `./build.sh` for full builds. This takes about a
+minute rather than 10-40, and it serializes builds per worktree and across agents. Under CCA, or when no snapshot
+exists, build the baseline as shown above.
+
+| Component | Profile | Notes |
+|-----------|---------|-------|
+| Libraries, Tools | `rel` | Libraries are Release: pass `-c Release` to `dotnet build` / `dotnet test` |
+| CoreCLR | `chk` | Runtime is Checked, libraries Release; use `-rc checked` (e.g. `build -- clr.runtime -rc checked`) |
+| Host | `rel` | Covers `clr+libs+host -rc release -lc release` |
+| Runtime Tests | `chk` | Covers `clr+libs -lc release -rc checked` |
+| Mono, WASM/WASI, Build Tasks | none | Use the commands above |
+
 Build on the branch you intend to modify — the baseline reflects your working tree at that moment. Baselining up front requires a clean HEAD; baselining after a probe failure means either stashing work-in-progress changes first or accepting that the baseline incorporates them.
 
 ⏱️ **This build can take up to 40 minutes.** Do not cancel unless no output for 5+ minutes.
