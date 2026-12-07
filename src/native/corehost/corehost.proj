@@ -12,7 +12,8 @@
     <BuildNativeHostTests Condition="'$(BuildNativeHostTests)' == ''">false</BuildNativeHostTests>
     <BuildNativeHostProduct Condition="'$(BuildNativeHostProduct)' == ''">true</BuildNativeHostProduct>
     <BuildCoreHostDependsOn>GenerateRuntimeVersionFile</BuildCoreHostDependsOn>
-    <BuildCoreHostDependsOn Condition="'$(EnableSourceControlManagerQueries)' == 'true'">$(BuildCoreHostDependsOn);InitializeSourceControlInformationFromSourceControlManager</BuildCoreHostDependsOn>
+    <!-- Arcade sets EnableSourceControlManagerQueries to false for DisableSourceLink only in its targets, which are imported after this. -->
+    <BuildCoreHostDependsOn Condition="'$(EnableSourceControlManagerQueries)' == 'true' and '$(DisableSourceLink)' != 'true'">$(BuildCoreHostDependsOn);InitializeSourceControlInformationFromSourceControlManager</BuildCoreHostDependsOn>
     <BuildCoreHostDependsOn Condition="'$(TargetsBrowser)' == 'true'">AcquireEmscriptenSdk;$(BuildCoreHostDependsOn)</BuildCoreHostDependsOn>
     <!-- WASI: the corehost native build needs the wasi-sdk (WASI_SDK_PATH, passed below). -->
     <BuildCoreHostDependsOn Condition="'$(TargetsWasi)' == 'true'">AcquireWasiSdk;$(BuildCoreHostDependsOn)</BuildCoreHostDependsOn>
