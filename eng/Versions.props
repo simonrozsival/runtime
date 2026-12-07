@@ -24,8 +24,11 @@
          The published manifests are built in dotnet/sdk so these values are for testing purposes only.
          Use an SDK-versioned VMR package if it is newer than the SDK specified in global.json. -->
     <!-- NETCoreSdkVersion is normally set by the SDK, but for non-SDK projects we need extract from global.json -->
-    <_GlobalJsonContent>$([System.IO.File]::ReadAllText('$(MSBuildThisFileDirectory)../global.json'))</_GlobalJsonContent>
-    <_GlobalJsonSdkVersion Condition="'$(_GlobalJsonContent)' != ''">$([System.Text.RegularExpressions.Regex]::Match($(_GlobalJsonContent), '"sdk"\s*:\s*\{[^\}]*"version"\s*:\s*"([^"]+)"', System.Text.RegularExpressions.RegexOptions.Singleline).Groups[1].Value)</_GlobalJsonSdkVersion>
+    <!-- Reading global.json is not cached between evaluations and is slow under endpoint protection.
+         The repo-local SDK is the global.json version, so use its version when it is the one running. -->
+    <_GlobalJsonSdkVersion Condition="'$(NETCoreSdkVersion)' != '' and '$(NetCoreRoot)' != '' and '$([MSBuild]::NormalizeDirectory($(NetCoreRoot)))' == '$([MSBuild]::NormalizeDirectory($(MSBuildThisFileDirectory)..,.dotnet))'">$(NETCoreSdkVersion)</_GlobalJsonSdkVersion>
+    <_GlobalJsonContent Condition="'$(_GlobalJsonSdkVersion)' == ''">$([System.IO.File]::ReadAllText('$(MSBuildThisFileDirectory)../global.json'))</_GlobalJsonContent>
+    <_GlobalJsonSdkVersion Condition="'$(_GlobalJsonSdkVersion)' == '' and '$(_GlobalJsonContent)' != ''">$([System.Text.RegularExpressions.Regex]::Match($(_GlobalJsonContent), '"sdk"\s*:\s*\{[^\}]*"version"\s*:\s*"([^"]+)"', System.Text.RegularExpressions.RegexOptions.Singleline).Groups[1].Value)</_GlobalJsonSdkVersion>
     <_DotnetSdkVersion>$(MicrosoftDotNetGenAPITaskPackageVersion)</_DotnetSdkVersion>
     <SdkVersionForWorkloadTesting Condition="$([System.String]::Compare('$(_GlobalJsonSdkVersion)', '$(_DotnetSdkVersion)')) &lt;= 0">$(_DotnetSdkVersion)</SdkVersionForWorkloadTesting>
     <SdkVersionForWorkloadTesting Condition="'$(SdkVersionForWorkloadTesting)' == ''">$(_GlobalJsonSdkVersion)</SdkVersionForWorkloadTesting>
