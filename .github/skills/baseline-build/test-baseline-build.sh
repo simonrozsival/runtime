@@ -123,6 +123,13 @@ if want lock; then
     BASELINE_BUILD_SLOTS=2 build "$A" & BASELINE_BUILD_SLOTS=2 build "$B" & wait
     check "two slots let two worktrees build concurrently" '[[ $(cat "$A/artifacts/concurrency.log" "$B/artifacts/concurrency.log" | max_col /dev/stdin 2) -eq 2 ]]'
 
+    (cd "$A" && BASELINE_BUILD_SLOTS=1 "$TOOL" build-worktree --exec -- "$TOOL" build-worktree --no-refresh -- -subset fake > "$T/last.log" 2>&1)
+    check "a build nested in --exec reuses the slot instead of deadlocking" '[[ $? -eq 0 ]]'
+
+    (cd "$A" && BASELINE_BUILD_SLOTS=1 "$TOOL" build-worktree --exec -- sleep 4) &
+    sleep 2
+    start=$SECONDS; BASELINE_BUILD_SLOTS=1 build "$B"; waited=$((SECONDS - start)); wait
+    check "a build waits for a slot held by --exec (waited ${waited}s)" '[[ $waited -ge 1 ]]'
     unset FAKE_SLEEP
 fi
 

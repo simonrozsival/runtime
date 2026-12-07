@@ -85,6 +85,8 @@ static class Cli
                                          after a seed always restores. A -build run that fails with a
                                          restore error is retried once with restore. --dry-run only prints
                                          the decision.
+            --exec -- <cmd...>           Instead, run any heavy command (e.g. ./build.sh host.tests -test)
+                                         in a heavy-build slot, without the worktree lock or restore logic.
           status                         Show snapshots, builder and lock state.
           update-main                    Build <remote>/main (or <ref>) in the shared builder, publish a
             [--commit <ref>] [--wait]    snapshot and delete old unused ones (--keep, default 2). Normally
@@ -102,7 +104,7 @@ static class Cli
 
         environment:
           BASELINE_BUILD_ROOT    Shared state directory (default ~/.dotnet-runtime).
-          BASELINE_BUILD_SLOTS   Heavy-build slot count for build-worktree and update-main
+          BASELINE_BUILD_SLOTS   Heavy-build slot count for build-worktree (incl. --exec) and update-main
                                  (default: cores / 8, min 1).
           BASELINE_BUILD_REFRESH_HOURS
                                  seed-worktree and build-worktree start a background update-main once
@@ -124,7 +126,7 @@ static class Cli
             if (a.StartsWith("--", StringComparison.Ordinal))
             {
                 string key = a[2..];
-                bool isFlag = key is "wait" or "force" or "background" or "no-refresh" or "clean" or "restore" or "no-restore" or "dry-run";
+                bool isFlag = key is "wait" or "force" or "background" or "no-refresh" or "clean" or "restore" or "no-restore" or "dry-run" or "exec";
                 s_opts[key] = isFlag ? "true" : (i + 1 < args.Length ? args[++i] : throw new ToolException($"missing value for {a}"));
             }
             else
@@ -648,6 +650,11 @@ static class Cli
 
     static int BuildCommand()
     {
+        if (Flag("exec"))
+        {
+            return ExecWithSlot();
+        }
+
         int rc = Build(out string profileName);
         // After the build, so a refresh never competes with the build the caller is waiting for.
         s_opts["profile"] = profileName;
@@ -1126,6 +1133,29 @@ static class Cli
 
             Thread.Sleep(2000);
         }
+    }
+
+    // Runs any heavy command (for example a long test run) in a machine-wide slot, without the worktree
+    // lock, so it can call back into build-worktree.
+    static int ExecWithSlot()
+    {
+        if (s_passthrough.Count == 0)
+        {
+            throw new ToolException("usage: build-worktree --exec -- <command> [args...]");
+        }
+
+        using var slot = AcquireSlot(DefaultSlots());
+        var psi = new ProcessStartInfo(s_passthrough[0]) { WorkingDirectory = s_cwd, UseShellExecute = false };
+        foreach (var a in s_passthrough.Skip(1))
+        {
+            psi.ArgumentList.Add(a);
+        }
+
+        psi.Environment[SlotHeldVariable] = "1";
+
+        using var proc = Process.Start(psi)!;
+        proc.WaitForExit();
+        return proc.ExitCode;
     }
 
     // ---------------------------------------------------------------- helpers

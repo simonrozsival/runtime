@@ -89,6 +89,7 @@ $S seed-worktree ../my-feature --branch my-feature
 $S build-worktree
 $S build-worktree -- clr.runtime+libs -c release -rc checked
 $S build-worktree --restore      # force a restore
+$S build-worktree --exec -- ./build.sh host.tests -test   # any other heavy command, in a slot
 
 $S status                        # snapshots, builder, in-progress update, busy slots, refresh due
 
@@ -128,10 +129,10 @@ The further the worktree is from the snapshot, the more the first build recompil
   restores in one worktree corrupt shared NuGet intermediates (for example the CoreCLR tools'
   `obj/`). A plain `./build.sh` doesn't take the lock; don't run one alongside `build-worktree` in the same
   worktree.
-- **Heavy-build slots.** `build-worktree` and `update-main` limit concurrent heavy builds to
+- **Heavy-build slots.** `build-worktree` (including `--exec`) and `update-main` limit concurrent heavy builds to
   `BASELINE_BUILD_SLOTS` (default: cores / 8, at least 1) so parallel agents do not thrash the
-  machine. A command started
-  under a slot that calls back into the tool reuses it instead of waiting for a second one. A
+  machine. A command started under a slot (for example `build-worktree --exec -- baseline-build.sh build-worktree`)
+  that calls back into the tool reuses it instead of waiting for a second one. A
   background refresh `update-main` takes its own slot.
 
 Locks use OS file locks (`flock` on Unix), so a crashed process never leaves a stale lock.
