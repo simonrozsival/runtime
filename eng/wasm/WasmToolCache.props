@@ -30,8 +30,8 @@
          checkout; a relative gitdir (git relative-worktrees) or a non-git checkout falls back to
          $(RepoRoot). The native helpers eng/wasm/wasm-tool-cache.{sh,cmd} apply the identical rule
          so provisioning and lookup can never disagree. -->
-    <_WasmToolGitPath>$([MSBuild]::NormalizePath('$(RepoRoot)', '.git'))</_WasmToolGitPath>
-    <_WasmToolGitFileText Condition="$([System.IO.File]::Exists('$(_WasmToolGitPath)'))">$([System.IO.File]::ReadAllText('$(_WasmToolGitPath)').Trim().Replace('\', '/'))</_WasmToolGitFileText>
+    <_WasmToolGitPath Condition="'$(WasmToolCacheDir)' == '' and '$(DOTNET_WASM_TOOL_CACHE_DIR)' == ''">$([MSBuild]::NormalizePath('$(RepoRoot)', '.git'))</_WasmToolGitPath>
+    <_WasmToolGitFileText Condition="'$(_WasmToolGitPath)' != '' and $([System.IO.File]::Exists('$(_WasmToolGitPath)'))">$([System.IO.File]::ReadAllText('$(_WasmToolGitPath)').Trim().Replace('\', '/'))</_WasmToolGitFileText>
     <_WasmToolGitDir Condition="$(_WasmToolGitFileText.StartsWith('gitdir:'))">$(_WasmToolGitFileText.Substring(7).Trim())</_WasmToolGitDir>
     <_WasmToolWorktreePrefix Condition="$(_WasmToolGitDir.Contains('/.git/worktrees/'))">$(_WasmToolGitDir.Substring(0, $(_WasmToolGitDir.IndexOf('/.git/worktrees/'))))</_WasmToolWorktreePrefix>
     <_WasmToolAnchorRoot>$(RepoRoot)</_WasmToolAnchorRoot>
