@@ -166,16 +166,42 @@ if [[ -f "$2/CMakeCache.txt" && "$(cat "$compiler_inputs_file" 2>/dev/null)" != 
     fi
 fi
 
+cmake_args=(
+  --no-warn-unused-cli
+  -G "$generator"
+  "-DCMAKE_INSTALL_PREFIX=$__CMakeBinDir"
+  $cmake_extra_defines
+  "${__UnprocessedCMakeArgs[@]}"
+  "${cmake_extra_defines_wasm[@]}"
+  -S "$1"
+  -B "$2"
+)
+
+# Re-running cmake with the arguments of the last successful configure redoes all of its work for
+# nothing: the generated build system already reruns cmake by itself when a CMakeLists.txt or any other
+# configure input file changes. Skip it in that case, which makes incremental native builds much cheaper.
+# The build system does not track the CMake version or environment variables the configure step reads,
+# so those are part of the recorded inputs too.
+configure_args_file="$2/cmake_configure_args.txt"
+configure_args="$compiler_inputs"$'\n'"$(cmake --version 2>/dev/null | head -n 1)"
+for var in ROOTFS_DIR TARGET_BUILD_ARCH CROSSCOMPILE TOOLCHAIN LLVM_ARM_HOME DEBUG_SANITIZERS __CMakeBinDir \
+           CFLAGS CXXFLAGS CPPFLAGS LDFLAGS $(compgen -e | grep '^CLR_' | sort); do
+    configure_args+=$'\n'"$var=$(printenv "$var")"
+done
+for arg in "${cmake_args[@]}"; do
+    configure_args+=$'\n'"$arg"
+done
+if [[ ${#cmake_fresh[@]} -eq 0 && -f "$2/CMakeCache.txt" && ( -f "$2/build.ninja" || -f "$2/Makefile" ) \
+      && "$(cat "$configure_args_file" 2>/dev/null)" == "$configure_args" ]]; then
+    echo "CMake arguments unchanged since $2 was last configured; skipping configure."
+    exit 0
+fi
+rm -f "$configure_args_file"
+
 $cmake_command \
   "${cmake_fresh[@]}" \
-  --no-warn-unused-cli \
-  -G "$generator" \
-  "-DCMAKE_INSTALL_PREFIX=$__CMakeBinDir" \
-  $cmake_extra_defines \
-  "${__UnprocessedCMakeArgs[@]}" \
-  "${cmake_extra_defines_wasm[@]}" \
-  -S "$1" \
-  -B "$2" \
-  && printf '%s\n' "$compiler_inputs" > "$compiler_inputs_file"
+  "${cmake_args[@]}" \
+  && printf '%s\n' "$compiler_inputs" > "$compiler_inputs_file" \
+  && printf '%s\n' "$configure_args" > "$configure_args_file"
 
 # don't add anything after this line so the cmake exit code gets propagated correctly
