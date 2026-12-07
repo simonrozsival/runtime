@@ -5,7 +5,10 @@ Get-ChildItem -Path "$VersionFolder" -Filter "_version.*" | ForEach-Object {
     $path = $_.FullName
     if ($_.Name -eq "_version.c") {
         # For _version.c, update the commit ID if it has changed from the last build.
-        $commit = (git rev-parse HEAD 2>$null)
+        # DisableSourceLink=true (an Arcade switch for local builds) also omits the commit from the managed
+        # binaries. Omit it here too, so that new commits don't rebuild and relink the native components.
+        $commit = $null
+        if ($env:DisableSourceLink -ne "true") { $commit = (git rev-parse HEAD 2>$null) }
         if (-not $commit) { $commit = "N/A" }
         $weak_substitute = "char sccsid[] __attribute__((used, weak)) = `"@(#)Version N/A @Commit: $commit`";"
         $retain_substitute = "static char sccsid[] __attribute__((used, retain)) = `"@(#)Version N/A @Commit: $commit`";"

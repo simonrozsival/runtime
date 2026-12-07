@@ -9,7 +9,12 @@ for path in "${__VersionFolder}/"*{.h,.c}; do
         # Set IFS to nothing to prevent the shell from combining all of the piped output into a single line in the script below
         IFS=
         # update commit
-        commit="$(git rev-parse HEAD 2>/dev/null)"
+        # DisableSourceLink=true (an Arcade switch for local builds) also omits the commit from the managed
+        # binaries. Omit it here too, so that new commits don't rebuild and relink the native components.
+        commit=
+        if [[ "$(echo "${DisableSourceLink:-}" | tr '[:upper:]' '[:lower:]')" != true ]]; then
+            commit="$(git rev-parse HEAD 2>/dev/null)"
+        fi
         commit="${commit:-N/A}"
         weak_substitute="$(printf 'char sccsid[] __attribute__((used, weak)) = "@(#)Version N/A @Commit: %s";\n' "$commit")"
         retain_substitute="$(printf 'static char sccsid[] __attribute__((used, retain)) = "@(#)Version N/A @Commit: %s";\n' "$commit")"
