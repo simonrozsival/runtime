@@ -92,14 +92,23 @@ its projects again. A scoped build does not update R2R images, the shared framew
 installers or host tests; run `build-worktree --full` before depending on those. Passing build.sh
 arguments after `--` always runs exactly that build and doesn't change the recorded state.
 
-`--test` also builds and runs the tests for the files edited since the last full build: test
-projects that contain an edited file, the edited library's own `tests/` projects, and test projects
-whose test or test-support project references reach an edited library. Test projects that only see
-the library through another library or the shared framework are **not** selected; run them
-explicitly when an edit can change their behavior. Test-only edits are built and run only with
-`--test`. The first `--test` after a full build evaluates all library test projects to build its
-index (10-15 seconds), and a test project built for the first time takes as long as a cold build of
-it (minutes for large ones such as `System.Text.Json.Tests`).
+`--test` also builds and runs the test projects that can observe the files edited since the last
+full build: test projects that compile an edited file, the edited library's own `tests/` projects,
+and every test project whose project references reach an edited library or test-support project,
+directly or through test-support projects and other libraries. Project references are the only way
+a test can reach a library outside the shared framework, so for those libraries (and for test-only
+edits) this selection is complete. It is not complete when an affected library ships in the
+shared framework (`artifacts/bin/testhost/*/shared/Microsoft.NETCore.App`, which includes most
+`System.*` libraries and some `Microsoft.Extensions.*Abstractions`): every test project runs on
+testhost and can load it without any reference. Then `--test` runs the focused tests (the closure
+without other libraries) first and, if they pass, all other library test projects for this OS (about
+290; a long run). `--test --focused` stops after the focused tests and prints a warning with the
+number of test projects it did not run: use it for fast iteration, and run the plain `--test` (or
+CI) before relying on the edit. Neither mode can see a library loaded only by file path or by
+reflection from a non-framework location. Test-only edits are built and run only with `--test`.
+The first `--test` after a full build evaluates all library test projects to build its index (10-20
+seconds), and a test project built for the first time takes as long as a cold build of it (minutes
+for large ones such as `System.Text.Json.Tests`).
 
 All commands go through the wrapper. Use the same profile arguments the snapshot was built with:
 
@@ -127,6 +136,7 @@ $S seed-worktree ../my-feature --branch my-feature
 $S build-worktree
 $S build-worktree -- clr.runtime+libs -c release -rc checked
 $S build-worktree --test         # also build and run the tests affected by the edits
+$S build-worktree --test --focused   # only the focused tests; warns about the ones not run
 $S build-worktree --full         # always run the full profile build
 $S build-worktree --dry-run      # print the scope or full-build decision and the restore decision
 $S build-worktree --restore      # force a restore

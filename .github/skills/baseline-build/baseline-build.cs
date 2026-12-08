@@ -76,14 +76,17 @@ static class Cli
             [--force] [--snapshot <id>]  newest snapshot's commit (detached, or on a new --branch).
                                          --force replaces an existing artifacts/.
           build-worktree                 Build the current worktree, holding the worktree lock and a
-            [--test] [--full]            heavy-build slot. Without "--", builds only the library projects
-            [--dry-run]                  owning the files changed since the last full build (found from
-                                         that build's binary log), with the same global properties, and
-                                         with --test also builds and runs the library test projects that
-                                         own a changed file or reference a rebuilt library. Falls back to
-                                         a full profile build when anything else changed (build logic, ref
-                                         or native sources, CoreLib, ...), when there is no recorded full
-                                         build, or with --full. --dry-run only prints the plan.
+            [--test [--focused]]         heavy-build slot. Without "--", builds only the library projects
+            [--full] [--dry-run]         owning the files changed since the last full build (found from
+                                         that build's binary log), with the same global properties. Falls
+                                         back to a full profile build when anything else changed (build
+                                         logic, ref or native sources, CoreLib, ...), when there is no
+                                         recorded full build, or with --full. --dry-run only prints the
+                                         plan. --test also builds and runs the library test projects that
+                                         compile an edited file or whose project references reach an
+                                         edited library; when an affected library ships in the shared
+                                         framework (which every test runs on), it runs those first and
+                                         then all other library test projects, unless --focused.
             [--restore|--no-restore]     A full build runs ./build.sh with the seeded profile's arguments
             [-- <build.sh args>]         (or the given ones). Adds -build (skipping restore) only when a
                                          strict fingerprint of restore inputs (build args, every non-source
@@ -134,7 +137,7 @@ static class Cli
             if (a.StartsWith("--", StringComparison.Ordinal))
             {
                 string key = a[2..];
-                bool isFlag = key is "wait" or "force" or "background" or "no-refresh" or "clean" or "restore" or "no-restore" or "dry-run" or "exec" or "full" or "test";
+                bool isFlag = key is "wait" or "force" or "background" or "no-refresh" or "clean" or "restore" or "no-restore" or "dry-run" or "exec" or "full" or "test" or "focused";
                 s_opts[key] = isFlag ? "true" : (i + 1 < args.Length ? args[++i] : throw new ToolException($"missing value for {a}"));
             }
             else
@@ -707,6 +710,11 @@ static class Cli
         }
 
         bool wantTests = Flag("test");
+        if (Flag("focused") && !wantTests)
+        {
+            throw new ToolException("--focused only applies with --test");
+        }
+
         if (s_passthrough.Count > 0)
         {
             if (wantTests)
@@ -728,7 +736,7 @@ static class Cli
                     Log("only test files changed; pass --test to build and run the affected tests");
                 }
 
-                return dryRun ? 0 : Scope.Run(wt, plan, wantTests, ConfigureBuildProcess);
+                return dryRun ? 0 : Scope.Run(wt, plan, wantTests, Flag("focused"), ConfigureBuildProcess);
             }
         }
         else
@@ -2487,7 +2495,7 @@ static class Scope
 
     public sealed record Plan(
         string? FullReason, SortedSet<string> Changed, SortedSet<string> Products, SortedSet<string> TestOnly,
-        SortedSet<string> Tests, string? TestGap, Index? Index);
+        SortedSet<string> Tests, string? TestGap, SortedSet<string> MoreTests, Index? Index);
 
     public sealed class Index
     {
@@ -2613,7 +2621,7 @@ static class Scope
     public static Plan MakePlan(string wt, string profile, List<string> args, bool wantTests)
     {
         var empty = new SortedSet<string>(StringComparer.Ordinal);
-        Plan Full(string reason, SortedSet<string>? changed = null) => new(reason, changed ?? empty, empty, empty, empty, null, null);
+        Plan Full(string reason, SortedSet<string>? changed = null) => new(reason, changed ?? empty, empty, empty, empty, null, empty, null);
 
         var st = LoadState(wt);
         if (st is null || !File.Exists(BinlogPath(wt)))
@@ -2638,7 +2646,7 @@ static class Scope
 
         if (changed.Count == 0)
         {
-            return new(null, changed, empty, empty, empty, null, null);
+            return new(null, changed, empty, empty, empty, null, empty, null);
         }
 
         if (changed.Count > MaxChangedFiles)
@@ -2707,14 +2715,20 @@ static class Scope
         }
 
         var selected = new SortedSet<string>(StringComparer.Ordinal);
+        var more = new SortedSet<string>(StringComparer.Ordinal);
+        string? gap = null;
         if (wantTests)
         {
             // Reverted files are rebuilt to restore the outputs, but don't select tests.
             var editedProducts = new SortedSet<string>(products.Where(p => edited.Any(f => index.Owners.TryGetValue(f, out var o) && o.ContainsKey(p))), StringComparer.Ordinal);
-            SelectTests(tests!, index, edited, editedProducts, selected);
+            gap = SelectTests(wt, tests!, index, edited, editedProducts, selected);
+            if (gap is not null)
+            {
+                more.UnionWith(tests!.Projects.Where(t => !selected.Contains(t)));
+            }
         }
 
-        return new(null, changed, products, testOnly, selected, null, index);
+        return new(null, changed, products, testOnly, selected, gap, more, index);
     }
 
     static string? Ineligible(string wt, string project, Index index)
@@ -2741,21 +2755,27 @@ static class Scope
         return index.Globals.ContainsKey(project) ? null : "was not built directly by the full build";
     }
 
-    // The focused set: test projects that own a changed file, the tests of each rebuilt library, and
-    // tests that reference a rebuilt project (directly or through test support projects). Tests that
-    // only use a rebuilt library through another library or the shared framework are not selected.
-    static void SelectTests(TestIndex tests, Index index, SortedSet<string> changed, SortedSet<string> products, SortedSet<string> selected)
+    // Selects the test projects that can observe the edits and returns why that selection is not
+    // provably complete (null when it is). The complete set is every test project whose project
+    // references reach an edited library or a project compiling an edited test file, directly or
+    // through test-support projects and other libraries, plus the edited library's own tests/ projects.
+    // That only holds for libraries outside the shared framework: every test project runs on testhost
+    // and can load a shared-framework library without referencing it. Then only the focused part is
+    // selected (the closure without other libraries, which for low-level libraries is nearly every
+    // test) and the caller treats the remaining test projects as possibly affected.
+    static string? SelectTests(string wt, TestIndex tests, Index index, SortedSet<string> edited, SortedSet<string> products, SortedSet<string> selected)
     {
-        foreach (var file in changed)
+        var seeds = new HashSet<string>(products, StringComparer.Ordinal);
+        foreach (var file in edited)
         {
             if (tests.Owners.TryGetValue(file, out var owners))
             {
-                selected.UnionWith(owners.Where(tests.Projects.Contains));
+                seeds.UnionWith(owners);
             }
 
             if (tests.Projects.Contains(file))
             {
-                selected.Add(file);
+                seeds.Add(file);
             }
         }
 
@@ -2765,31 +2785,74 @@ static class Scope
             selected.UnionWith(tests.Projects.Where(t => t.StartsWith(libTests, StringComparison.Ordinal)));
         }
 
-        foreach (var test in tests.Projects)
+        var wide = Dependents(seeds, tests.References, index.References);
+        string? gap = null;
+        var frameworks = SharedFrameworkDirs(wt);
+        if (products.Count > 0 && frameworks.Count == 0)
         {
-            var seen = new HashSet<string>(StringComparer.Ordinal);
-            var stack = new Stack<string>([test]);
-            while (stack.TryPop(out var p))
+            gap = "there is no testhost shared framework to tell which edited libraries every test project can load";
+        }
+
+        foreach (var p in products.Concat(wide.Order(StringComparer.Ordinal)))
+        {
+            if (gap is not null)
             {
-                if (!seen.Add(p))
-                {
-                    continue;
-                }
+                break;
+            }
 
-                if (products.Contains(p))
-                {
-                    selected.Add(test);
-                    break;
-                }
+            var m = Regex.Match(p, @"^src/libraries/[^/]+/src/([^/]+)\.csproj$");
+            if (m.Success && frameworks.Any(d => File.Exists(Path.Combine(d, m.Groups[1].Value + ".dll"))))
+            {
+                gap = $"{m.Groups[1].Value} ships in the shared framework, which every test project runs on";
+            }
+        }
 
-                // Not through other libraries: in-box libraries reference each other's implementation
-                // projects, so that closure is nearly every test.
-                foreach (var r in tests.References.GetValueOrDefault(p) ?? [])
+        var reached = gap is null ? wide : Dependents(seeds, tests.References);
+        selected.UnionWith(reached.Where(tests.Projects.Contains));
+        return gap;
+    }
+
+    // The projects that reference any of the seeds, transitively, including the seeds.
+    static HashSet<string> Dependents(IEnumerable<string> seeds, params Dictionary<string, HashSet<string>>[] graphs)
+    {
+        var reverse = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+        foreach (var graph in graphs)
+        {
+            foreach (var (from, tos) in graph)
+            {
+                foreach (var to in tos)
                 {
-                    stack.Push(r);
+                    Add(reverse, to, from);
                 }
             }
         }
+
+        var reached = new HashSet<string>(StringComparer.Ordinal);
+        var queue = new Queue<string>(seeds);
+        while (queue.TryDequeue(out var p))
+        {
+            if (reached.Add(p))
+            {
+                foreach (var d in reverse.GetValueOrDefault(p) ?? [])
+                {
+                    queue.Enqueue(d);
+                }
+            }
+        }
+
+        return reached;
+    }
+
+    static List<string> SharedFrameworkDirs(string wt)
+    {
+        string testhost = Path.Combine(wt, "artifacts", "bin", "testhost");
+        return Directory.Exists(testhost)
+            ? Directory.EnumerateDirectories(testhost)
+                .Select(d => Path.Combine(d, "shared", "Microsoft.NETCore.App"))
+                .Where(Directory.Exists)
+                .SelectMany(Directory.EnumerateDirectories)
+                .ToList()
+            : [];
     }
 
     // ------------------------------------------------------------ product index (from full.binlog)
@@ -3258,19 +3321,29 @@ static class Scope
 
         if (wantTests)
         {
-            foreach (var t in plan.Tests)
+            foreach (var t in plan.Tests.Take(20))
             {
                 Cli.Log($"  test  {t}");
+            }
+
+            if (plan.Tests.Count > 20)
+            {
+                Cli.Log($"  test  ... and {plan.Tests.Count - 20} more");
             }
 
             if (plan.Tests.Count == 0)
             {
                 Cli.Log("  no test project is affected");
             }
+
+            if (plan.TestGap is not null)
+            {
+                Cli.Log($"  the selection is not provably complete: {plan.TestGap}; {plan.MoreTests.Count} more library test projects may be affected");
+            }
         }
     }
 
-    public static int Run(string wt, Plan plan, bool wantTests, Action<ProcessStartInfo> configure)
+    public static int Run(string wt, Plan plan, bool wantTests, bool focused, Action<ProcessStartInfo> configure)
     {
         var st = LoadState(wt)!;
         if (plan.Products.Count > 0)
@@ -3292,15 +3365,41 @@ static class Scope
             Cli.Log("note: the scoped build updates the libraries in testhost and the runtime pack layout, but not R2R images, installers or host tests; use --full for those");
         }
 
-        if (!wantTests || plan.Tests.Count == 0)
+        if (!wantTests)
         {
             return 0;
         }
 
-        string testProj = Path.Combine(Dir(wt), "scope-tests.proj");
-        WriteDriver(testProj, plan.Tests.Select(p => Path.Combine(wt, p)), TestGlobals(plan.Index!), "Build;Test", null);
+        if (plan.Tests.Count > 0)
+        {
+            int rc = RunTests(wt, plan, plan.Tests, "scope-tests", configure);
+            if (rc != 0)
+            {
+                return rc;
+            }
+        }
+
+        if (plan.TestGap is null || plan.MoreTests.Count == 0)
+        {
+            return 0;
+        }
+
+        if (focused)
+        {
+            Cli.Log($"warning: --focused: did not run {plan.MoreTests.Count} more library test projects that may be affected ({plan.TestGap}); the edit is not fully tested");
+            return 0;
+        }
+
+        Cli.Log($"running the other {plan.MoreTests.Count} library test projects too, because {plan.TestGap} (--focused skips them)");
+        return RunTests(wt, plan, plan.MoreTests, "scope-tests-more", configure);
+    }
+
+    static int RunTests(string wt, Plan plan, IEnumerable<string> tests, string name, Action<ProcessStartInfo> configure)
+    {
+        string testProj = Path.Combine(Dir(wt), name + ".proj");
+        WriteDriver(testProj, tests.Select(p => Path.Combine(wt, p)), TestGlobals(plan.Index!), "Build;Test", null);
         AddRestoreTarget(testProj);
-        return RunMSBuild(wt, testProj, "scope-tests", restore: true, configure);
+        return RunMSBuild(wt, testProj, name, restore: true, configure);
     }
 
     static void RewriteProperties(string proj, List<SortedDictionary<string, string>> perProject)
