@@ -141,14 +141,26 @@ Locks use OS file locks (`flock` on Unix), so a crashed process never leaves a s
 
 - On a loaded machine, a no-op build of an unpatched `main` worktree takes about 45 seconds with
   `build-worktree`, versus 65-90 seconds before `build-worktree` passed the WASM tool versions through the
-  environment. Most of the remaining time comes from things `build-worktree` can't change:
+  environment. Most of the remaining time came from things `build-worktree` can't change:
   - `src/installer/tests/hostpretest.proj` always runs a nested restore of the CoreCLR shared
     framework project, about 10 seconds, even with `-build`.
   - `eng/Versions.props` reads `global.json` and `WasmToolCache.props` reads `.git` in every
     evaluation.
   - The native build scripts rerun CMake configure every time.
 
-  Fixing these is tracked separately; with them, a no-op build takes 25-32 seconds.
+  The build-system commits on this branch (M2) fix these. With them, a raw no-op `clr+libs+host`
+  build takes 21-26 seconds instead of 33-48. What's left is mostly evaluating about 630 projects.
+  The Windows `gen-buildsys.cmd` has no configure skip yet.
+- Every new commit changes the embedded commit SHA (SourceLink json, native `_version.c`,
+  corehost `configure.h`). That makes even an empty commit rebuild most of the tree: 864 seconds,
+  267 ninja steps, 769 `Csc` and 123 ILLink runs. Agent worktrees can opt into a stable mode with
+  `export DisableSourceLink=true`. The commit is then stamped as `N/A`, and an unchanged-source
+  commit builds in 31-33 seconds with 0 ninja steps. Never use it for shipping builds. Switching
+  into stable mode costs about 60 seconds and switching out about 260 seconds, because both
+  invalidate the stamped outputs.
+- A one-line library edit still takes 165-220 seconds with a full `build-worktree`, mostly ILLink,
+  ApiCompat and R2R. For library loops, build the library project directly; scoped builds (M3) are
+  the next step.
 - Precompiled headers embed absolute header paths, so `seed-worktree` recompiles them in place (a few
   seconds) and keeps their timestamps. Without that, the first edit to a `.cpp` in a PCH target
   fails with `redefinition of ...` errors.
