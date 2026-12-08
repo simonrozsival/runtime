@@ -21,10 +21,12 @@ Seeding a worktree:
    APFS, Btrfs, XFS or ReFS/Dev Drive.
 2. Relocates it to the worktree path. This rewrites absolute paths, CMake object directories,
    and ninja log hashes and dependencies.
-3. Rewrites path-dependent MSBuild hash caches (`*.CoreCompileInputs.cache`, `*.genbundle.cache`,
+3. Rewrites path-dependent MSBuild hash caches (`*.genruntimeconfig.cache`, `*.genbundle.cache`,
    the `*.assets.cache` settings hash) for the new root. Their inputs are recorded from the
    publish build's binlog. Each hash is recomputed for the snapshot root first and only replaced
-   if it matches.
+   if it matches. `*.CoreCompileInputs.cache` hashes are already root-relative
+   (`eng/relocatableCompileCache.targets`), so a missed repair recompiles 3 xunit test projects
+   rather than all 769 managed assemblies.
 4. Retimes source files that are unchanged since the snapshot commit and rebuilds precompiled headers.
 
 On macOS a seed takes about 30 seconds. After that, an incremental build only rebuilds what
