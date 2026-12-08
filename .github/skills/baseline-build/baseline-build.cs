@@ -75,10 +75,18 @@ static class Cli
             [--branch <name>]            If <path> doesn't exist, first create a worktree there at the
             [--force] [--snapshot <id>]  newest snapshot's commit (detached, or on a new --branch).
                                          --force replaces an existing artifacts/.
-          build-worktree                 Run ./build.sh in the current worktree with the seeded profile's
-            [--restore|--no-restore]     arguments (or the given ones), holding the worktree lock and a
-            [--dry-run]                  heavy-build slot. Adds -build (skipping restore) only when a
-            [-- <build.sh args>]         strict fingerprint of restore inputs (build args, every non-source
+          build-worktree                 Build the current worktree, holding the worktree lock and a
+            [--test] [--full]            heavy-build slot. Without "--", builds only the library projects
+            [--dry-run]                  owning the files changed since the last full build (found from
+                                         that build's binary log), with the same global properties, and
+                                         with --test also builds and runs the library test projects that
+                                         own a changed file or reference a rebuilt library. Falls back to
+                                         a full profile build when anything else changed (build logic, ref
+                                         or native sources, CoreLib, ...), when there is no recorded full
+                                         build, or with --full. --dry-run only prints the plan.
+            [--restore|--no-restore]     A full build runs ./build.sh with the seeded profile's arguments
+            [-- <build.sh args>]         (or the given ones). Adds -build (skipping restore) only when a
+                                         strict fingerprint of restore inputs (build args, every non-source
                                          file, environment, SDK, NuGet config) and of the restore outputs
                                          and restored packages matches the record of the last successful
                                          restore by build-worktree; otherwise restores. The first build
@@ -126,7 +134,7 @@ static class Cli
             if (a.StartsWith("--", StringComparison.Ordinal))
             {
                 string key = a[2..];
-                bool isFlag = key is "wait" or "force" or "background" or "no-refresh" or "clean" or "restore" or "no-restore" or "dry-run" or "exec";
+                bool isFlag = key is "wait" or "force" or "background" or "no-refresh" or "clean" or "restore" or "no-restore" or "dry-run" or "exec" or "full" or "test";
                 s_opts[key] = isFlag ? "true" : (i + 1 < args.Length ? args[++i] : throw new ToolException($"missing value for {a}"));
             }
             else
@@ -146,7 +154,7 @@ static class Cli
         return 1;
     }
 
-    static void Log(string message) => Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] {message}");
+    internal static void Log(string message) => Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] {message}");
 
     // ---------------------------------------------------------------- layout
 
@@ -235,6 +243,11 @@ static class Cli
         });
         Console.WriteLine($"heavy-build slots: {busy}/{slots} busy");
         Console.WriteLine($"refresh:  {RefreshBlocker(p, snaps) ?? "due; the next seed or build starts it"}");
+        if (FindTopLevel(s_cwd) is { } wt)
+        {
+            Console.WriteLine($"worktree: {wt}: {Scope.Describe(wt)}");
+        }
+
         return 0;
     }
 
@@ -693,6 +706,72 @@ static class Cli
             return RunBuildScript(wt, buildArgs, out _);
         }
 
+        bool wantTests = Flag("test");
+        if (s_passthrough.Count > 0)
+        {
+            if (wantTests)
+            {
+                throw new ToolException("--test only applies to the profile build; pass the test arguments to build.sh instead");
+            }
+
+            return FullBuild(wt, artifacts, buildArgs, []);
+        }
+
+        if (!Flag("full"))
+        {
+            var plan = Scope.MakePlan(wt, profileName, buildArgs, wantTests);
+            Scope.Explain(plan, wantTests);
+            if (plan.FullReason is null)
+            {
+                if (plan.Products.Count == 0 && plan.TestOnly.Count > 0 && !wantTests)
+                {
+                    Log("only test files changed; pass --test to build and run the affected tests");
+                }
+
+                return dryRun ? 0 : Scope.Run(wt, plan, wantTests, ConfigureBuildProcess);
+            }
+        }
+        else
+        {
+            Log("full build: --full was passed");
+        }
+
+        if (dryRun)
+        {
+            return FullBuild(wt, artifacts, buildArgs, ["-bl"]);
+        }
+
+        var started = DateTime.Now;
+        var scopeState = Scope.BeginFull(wt, profileName, buildArgs);
+        int fullRc = FullBuild(wt, artifacts, buildArgs, ["-bl"]);
+        if (fullRc == 0)
+        {
+            Log(Scope.CompleteFull(wt, scopeState, started) is { } why
+                ? $"not recording the full build ({why}); the next build is a full build again"
+                : "recorded the full build; the next build-worktree builds only the libraries affected by later edits");
+        }
+
+        if (wantTests)
+        {
+            Log("--test: tests are only selected for scoped builds; after a full build run them with ./build.sh libs.tests -test, or the test project's Test target, or run build-worktree --test again after the next edit");
+        }
+
+        return fullRc;
+    }
+
+    internal static void ConfigureBuildProcess(ProcessStartInfo psi)
+    {
+        string wt = psi.WorkingDirectory;
+        PrimeEvaluationEnvironment(wt, psi.Environment);
+        psi.Environment[SlotHeldVariable] = "1";
+        psi.Environment["DOTNET_MULTILEVEL_LOOKUP"] = "0";
+        psi.Environment["DOTNET_CLI_TELEMETRY_OPTOUT"] = "1";
+        psi.Environment["PATH"] = Path.Combine(wt, ".dotnet") + Path.PathSeparator + Environment.GetEnvironmentVariable("PATH");
+    }
+
+    static int FullBuild(string wt, string artifacts, List<string> buildArgs, List<string> extraArgs)
+    {
+        bool dryRun = Flag("dry-run");
         string statePath = RestoreFingerprint.StatePath(artifacts, buildArgs);
         List<string> reasons = Flag("restore") ? ["--restore was passed"]
             : Flag("no-restore") ? []
@@ -703,7 +782,7 @@ static class Cli
             Log(Flag("no-restore")
                 ? "skipping restore (--no-restore)"
                 : "restore inputs and outputs are unchanged since the last restore; skipping restore (pass --restore to force one)");
-            int rc = RunBuildScript(wt, [.. buildArgs, "-build"], out bool restoreError);
+            int rc = RunBuildScript(wt, [.. buildArgs, "-build", .. extraArgs], out bool restoreError);
             if (rc == 0 || !restoreError || Flag("no-restore"))
             {
                 return rc;
@@ -724,7 +803,7 @@ static class Cli
 
         if (dryRun)
         {
-            return RunBuildScript(wt, [.. buildArgs, "-restore", "-build"], out _);
+            return RunBuildScript(wt, [.. buildArgs, "-restore", "-build", .. extraArgs], out _);
         }
 
         // Never leave a record behind that predates this restore, whatever its outcome.
@@ -743,7 +822,7 @@ static class Cli
             Log($"cannot fingerprint restore inputs ({e.Message}); the next build will restore again");
         }
 
-        int restoreRc = RunBuildScript(wt, [.. buildArgs, "-restore", "-build"], out _);
+        int restoreRc = RunBuildScript(wt, [.. buildArgs, "-restore", "-build", .. extraArgs], out _);
         if (restoreRc == 0 && pre is not null)
         {
             Log(RestoreFingerprint.Record(wt, statePath, pre, buildArgs) is { } refused
@@ -766,7 +845,7 @@ static class Cli
         ("WasiSdkVersion", "eng/wasm/wasi-sdk-version.txt"),
     ];
 
-    static void PrimeEvaluationEnvironment(string wt, IDictionary<string, string?> env)
+    internal static void PrimeEvaluationEnvironment(string wt, IDictionary<string, string?> env)
     {
         if (!File.Exists(Path.Combine(wt, "eng", "wasm", "WasmToolCache.props")))
         {
@@ -1105,7 +1184,7 @@ static class Cli
 
     // Set for every child of a slot holder, so a nested build-worktree or update-main does not wait for a second slot
     // (with one slot, that would deadlock).
-    const string SlotHeldVariable = "BASELINE_BUILD_SLOT_HELD";
+    internal const string SlotHeldVariable = "BASELINE_BUILD_SLOT_HELD";
 
     static IDisposable? AcquireSlot(int slots)
     {
@@ -1371,6 +1450,8 @@ static class RestoreFingerprint
         "_", "PWD", "OLDPWD", "SHLVL", "TERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSION", "TERM_SESSION_ID",
         "SSH_AUTH_SOCK", "SSH_AGENT_PID", "GH_TOKEN", "GITHUB_TOKEN", "COLORTERM", "LINES", "COLUMNS",
         "SECURITYSESSIONID", "__CF_USER_TEXT_ENCODING", "LOGNAME", "DOTNET_CLI_TELEMETRY_SESSIONID",
+        // Logging switches; the binlog reader used for scoped builds sets them in-process.
+        "MSBUILDLOGIMPORTS", "MSBUILDTARGETOUTPUTLOGGING",
     };
 
     static readonly string[] s_envDenyPrefixes = ["COPILOT_", "VSCODE_", "ITERM_", "XPC_", "Apple_", "__CFBundle", "BASELINE_BUILD_"];
@@ -1578,7 +1659,7 @@ static class RestoreFingerprint
         }
     }
 
-    static List<string> HashObjects(string wt, List<string> paths)
+    internal static List<string> HashObjects(string wt, List<string> paths)
     {
         if (paths.Count == 0)
         {
@@ -2370,5 +2451,908 @@ static class BuildCaches
         }
 
         return SHA256.HashData(ms.ToArray());
+    }
+}
+
+// Scoped builds: rebuild only the library projects that own the files changed since the last full
+// profile build, invoking each with the exact global properties the full build used, so scoped and full
+// builds share one set of outputs and never invalidate each other. Ownership comes from the evaluation
+// data of the full build's binary log (items, imports and properties of every project), not from paths.
+// Anything the scoped build can't prove it handles falls back to the full build.
+static class Scope
+{
+    const int StateVersion = 1;
+    const int IndexVersion = 4;
+    const int MaxChangedFiles = 400;
+
+    static readonly HashSet<string> s_buildLogicExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".csproj", ".vbproj", ".fsproj", ".ilproj", ".proj", ".props", ".targets", ".projitems", ".shproj", ".sln", ".slnx",
+    };
+
+    // Present only in restore evaluations, which don't build anything.
+    static readonly string[] s_restoreGlobals = ["MSBuildRestoreSessionId", "ExcludeRestorePackageImports"];
+
+    public sealed class State
+    {
+        public int Version { get; set; }
+        public string Profile { get; set; } = "";
+        public List<string> Args { get; set; } = [];
+        public string Head { get; set; } = "";
+        public DateTimeOffset Time { get; set; }
+        public SortedDictionary<string, string> Dirty { get; set; } = new(StringComparer.Ordinal);
+        public SortedSet<string> ScopedFiles { get; set; } = new(StringComparer.Ordinal);
+        public int ScopedBuilds { get; set; }
+    }
+
+    public sealed record Plan(
+        string? FullReason, SortedSet<string> Changed, SortedSet<string> Products, SortedSet<string> TestOnly,
+        SortedSet<string> Tests, string? TestGap, Index? Index);
+
+    public sealed class Index
+    {
+        // file -> owner project -> relations (item types, "import" or "property"); all paths repo-relative.
+        public Dictionary<string, Dictionary<string, SortedSet<string>>> Owners { get; } = new(StringComparer.Ordinal);
+        public Dictionary<string, HashSet<string>> References { get; } = new(StringComparer.Ordinal);
+        // Encoded global properties of each Build invocation the full build executed for a project.
+        public Dictionary<string, SortedSet<string>> Globals { get; } = new(StringComparer.Ordinal);
+        public SortedDictionary<string, string> RootGlobals { get; set; } = new(StringComparer.Ordinal);
+    }
+
+    sealed class TestIndex
+    {
+        public SortedSet<string> Projects { get; } = new(StringComparer.Ordinal);
+        public Dictionary<string, HashSet<string>> Owners { get; } = new(StringComparer.Ordinal);
+        public Dictionary<string, HashSet<string>> References { get; } = new(StringComparer.Ordinal);
+    }
+
+    public static string Dir(string wt) => Path.Combine(wt, "artifacts", "obj", "baseline-build");
+    static string StatePath(string wt) => Path.Combine(Dir(wt), "scope-state.json");
+    static string BinlogPath(string wt) => Path.Combine(Dir(wt), "full.binlog");
+    static string IndexPath(string wt) => Path.Combine(Dir(wt), "product-index.tsv");
+    static string TestIndexPath(string wt) => Path.Combine(Dir(wt), "test-index.tsv");
+
+    public static State? LoadState(string wt)
+    {
+        try
+        {
+            var st = File.Exists(StatePath(wt)) ? JsonSerializer.Deserialize<State>(File.ReadAllText(StatePath(wt))) : null;
+            return st?.Version == StateVersion ? st : null;
+        }
+        catch (Exception e) when (e is IOException or JsonException)
+        {
+            return null;
+        }
+    }
+
+    static void SaveState(string wt, State st)
+    {
+        Directory.CreateDirectory(Dir(wt));
+        string tmp = $"{StatePath(wt)}.{Environment.ProcessId}.tmp";
+        File.WriteAllText(tmp, JsonSerializer.Serialize(st));
+        File.Move(tmp, StatePath(wt), overwrite: true);
+    }
+
+    // Before a full profile build: forget the previous one (whatever this build's outcome) and capture
+    // the sources it is about to build.
+    public static State BeginFull(string wt, string profile, List<string> args)
+    {
+        Directory.CreateDirectory(Dir(wt));
+        foreach (var f in new[] { StatePath(wt), BinlogPath(wt), IndexPath(wt), TestIndexPath(wt) })
+        {
+            File.Delete(f);
+        }
+
+        var st = new State { Version = StateVersion, Profile = profile, Args = args, Head = Cli.GitOut(wt, "rev-parse", "HEAD").Trim(), Time = DateTimeOffset.Now };
+        var present = new List<string>();
+        foreach (var rec in Cli.GitOut(wt, "status", "--porcelain=v1", "-z", "-uall", "--no-renames", "--ignore-submodules=all").Split('\0', StringSplitOptions.RemoveEmptyEntries))
+        {
+            string path = rec[3..];
+            if (File.Exists(Path.Combine(wt, path)))
+            {
+                present.Add(path);
+            }
+            else
+            {
+                st.Dirty[path] = "deleted";
+            }
+        }
+
+        foreach (var (path, oid) in present.Zip(RestoreFingerprint.HashObjects(wt, present)))
+        {
+            st.Dirty[path] = oid;
+        }
+
+        return st;
+    }
+
+    public static string? CompleteFull(string wt, State st, DateTime started)
+    {
+        var log = Directory.Exists(Path.Combine(wt, "artifacts", "log"))
+            ? Directory.EnumerateFiles(Path.Combine(wt, "artifacts", "log"), "Build.binlog", SearchOption.AllDirectories)
+                .Select(f => new FileInfo(f)).Where(f => f.LastWriteTimeUtc >= started.ToUniversalTime()).OrderByDescending(f => f.LastWriteTimeUtc).FirstOrDefault()
+            : null;
+        if (log is null)
+        {
+            return "the build produced no binary log";
+        }
+
+        Directory.CreateDirectory(Dir(wt));
+        File.Copy(log.FullName, BinlogPath(wt), overwrite: true);
+        SaveState(wt, st);
+        return null;
+    }
+
+    // Files whose content differs from what the last full build saw, plus files a scoped build has
+    // already built (so reverting an edit rebuilds its owners again).
+    // Files that differ from the last full build, plus files a scoped build compiled since (their
+    // outputs may still differ even if the file was reverted). The second set is only the former.
+    static (SortedSet<string> Changed, SortedSet<string> Edited) Changed(string wt, State st)
+    {
+        var candidates = new SortedSet<string>(StringComparer.Ordinal);
+        candidates.UnionWith(Cli.GitOut(wt, "diff", "--name-only", "-z", "--no-renames", "--ignore-submodules=all", st.Head, "--").Split('\0', StringSplitOptions.RemoveEmptyEntries));
+        candidates.UnionWith(Cli.GitOut(wt, "ls-files", "-o", "--exclude-standard", "-z").Split('\0', StringSplitOptions.RemoveEmptyEntries));
+        var present = candidates.Where(p => File.Exists(Path.Combine(wt, p))).ToList();
+        var oids = present.Zip(RestoreFingerprint.HashObjects(wt, present)).ToDictionary(x => x.First, x => x.Second, StringComparer.Ordinal);
+        var changed = new SortedSet<string>(StringComparer.Ordinal);
+        foreach (var p in candidates)
+        {
+            string now = oids.TryGetValue(p, out var oid) ? oid : "deleted";
+            if (!st.Dirty.TryGetValue(p, out var was) || was != now)
+            {
+                changed.Add(p);
+            }
+        }
+
+        changed.UnionWith(st.Dirty.Keys.Where(p => !candidates.Contains(p)));
+        var edited = new SortedSet<string>(changed, StringComparer.Ordinal);
+        changed.UnionWith(st.ScopedFiles);
+        return (changed, edited);
+    }
+
+    public static Plan MakePlan(string wt, string profile, List<string> args, bool wantTests)
+    {
+        var empty = new SortedSet<string>(StringComparer.Ordinal);
+        Plan Full(string reason, SortedSet<string>? changed = null) => new(reason, changed ?? empty, empty, empty, empty, null, null);
+
+        var st = LoadState(wt);
+        if (st is null || !File.Exists(BinlogPath(wt)))
+        {
+            return Full("there is no record of a full build of this worktree by build-worktree");
+        }
+
+        if (st.Profile != profile || !st.Args.SequenceEqual(args))
+        {
+            return Full($"the last full build used other arguments ({string.Join(' ', st.Args)})");
+        }
+
+        SortedSet<string> changed, edited;
+        try
+        {
+            (changed, edited) = Changed(wt, st);
+        }
+        catch (ToolException e)
+        {
+            return Full($"cannot determine the changed files ({e.Message.Split('\n')[0]})");
+        }
+
+        if (changed.Count == 0)
+        {
+            return new(null, changed, empty, empty, empty, null, null);
+        }
+
+        if (changed.Count > MaxChangedFiles)
+        {
+            return Full($"{changed.Count} files changed since the last full build", changed);
+        }
+
+        Index index;
+        try
+        {
+            index = LoadIndex(wt);
+        }
+        catch (Exception e) when (e is IOException or InvalidDataException or FormatException or EndOfStreamException)
+        {
+            return Full($"cannot read the binary log of the last full build ({e.Message})", changed);
+        }
+
+        var products = new SortedSet<string>(StringComparer.Ordinal);
+        var unowned = new List<string>();
+        foreach (var file in changed)
+        {
+            if (!index.Owners.TryGetValue(file, out var owners))
+            {
+                unowned.Add(file);
+                continue;
+            }
+
+            if (s_buildLogicExtensions.Contains(Path.GetExtension(file)))
+            {
+                return Full($"{file} is build logic", changed);
+            }
+
+            foreach (var (owner, relations) in owners)
+            {
+                if (relations.Contains("import"))
+                {
+                    return Full($"{file} is imported by {owner}", changed);
+                }
+
+                if (Ineligible(wt, owner, index) is { } why)
+                {
+                    return Full($"{file} is an input of {owner}, which {why}", changed);
+                }
+
+                products.Add(owner);
+            }
+        }
+
+        TestIndex? tests = null;
+        var testOnly = new SortedSet<string>(StringComparer.Ordinal);
+        if (unowned.Count > 0 || wantTests)
+        {
+            tests = LoadTestIndex(wt, st.Head, index, changed);
+        }
+
+        foreach (var file in unowned)
+        {
+            bool isTestProject = tests!.Projects.Contains(file);
+            if (!file.StartsWith("src/libraries/", StringComparison.Ordinal)
+                || (!isTestProject && (s_buildLogicExtensions.Contains(Path.GetExtension(file)) || !tests.Owners.ContainsKey(file))))
+            {
+                return Full($"{file} is not an input of any library or library test project", changed);
+            }
+
+            testOnly.Add(file);
+        }
+
+        var selected = new SortedSet<string>(StringComparer.Ordinal);
+        if (wantTests)
+        {
+            // Reverted files are rebuilt to restore the outputs, but don't select tests.
+            var editedProducts = new SortedSet<string>(products.Where(p => edited.Any(f => index.Owners.TryGetValue(f, out var o) && o.ContainsKey(p))), StringComparer.Ordinal);
+            SelectTests(tests!, index, edited, editedProducts, selected);
+        }
+
+        return new(null, changed, products, testOnly, selected, null, index);
+    }
+
+    static string? Ineligible(string wt, string project, Index index)
+    {
+        var m = Regex.Match(project, @"^src/libraries/([^/]+)/src/[^/]+\.csproj$");
+        if (!m.Success)
+        {
+            return "is not a library implementation project";
+        }
+
+        string lib = m.Groups[1].Value;
+        if (lib.StartsWith("System.Private.CoreLib", StringComparison.Ordinal))
+        {
+            return "is CoreLib";
+        }
+
+        // Without a reference assembly project, dependents compile against this implementation and
+        // would have to be rebuilt too.
+        if (!File.Exists(Path.Combine(wt, "src", "libraries", lib, "ref", lib + ".csproj")))
+        {
+            return "has no reference assembly project";
+        }
+
+        return index.Globals.ContainsKey(project) ? null : "was not built directly by the full build";
+    }
+
+    // The focused set: test projects that own a changed file, the tests of each rebuilt library, and
+    // tests that reference a rebuilt project (directly or through test support projects). Tests that
+    // only use a rebuilt library through another library or the shared framework are not selected.
+    static void SelectTests(TestIndex tests, Index index, SortedSet<string> changed, SortedSet<string> products, SortedSet<string> selected)
+    {
+        foreach (var file in changed)
+        {
+            if (tests.Owners.TryGetValue(file, out var owners))
+            {
+                selected.UnionWith(owners.Where(tests.Projects.Contains));
+            }
+
+            if (tests.Projects.Contains(file))
+            {
+                selected.Add(file);
+            }
+        }
+
+        foreach (var product in products)
+        {
+            string libTests = product[..product.IndexOf("/src/", "src/libraries/".Length, StringComparison.Ordinal)] + "/tests/";
+            selected.UnionWith(tests.Projects.Where(t => t.StartsWith(libTests, StringComparison.Ordinal)));
+        }
+
+        foreach (var test in tests.Projects)
+        {
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            var stack = new Stack<string>([test]);
+            while (stack.TryPop(out var p))
+            {
+                if (!seen.Add(p))
+                {
+                    continue;
+                }
+
+                if (products.Contains(p))
+                {
+                    selected.Add(test);
+                    break;
+                }
+
+                // Not through other libraries: in-box libraries reference each other's implementation
+                // projects, so that closure is nearly every test.
+                foreach (var r in tests.References.GetValueOrDefault(p) ?? [])
+                {
+                    stack.Push(r);
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ product index (from full.binlog)
+
+    static Index LoadIndex(string wt)
+    {
+        string path = IndexPath(wt);
+        string stamp = $"#v{IndexVersion} {new FileInfo(BinlogPath(wt)).Length} {File.GetLastWriteTimeUtc(BinlogPath(wt)).Ticks}";
+        if (File.Exists(path) && File.ReadLines(path).FirstOrDefault() == stamp)
+        {
+            return ReadIndex(path);
+        }
+
+        var sw = Stopwatch.StartNew();
+        var index = ExtractIndex(wt, BinlogPath(wt));
+        string tmp = $"{path}.{Environment.ProcessId}.tmp";
+        using (var w = new StreamWriter(tmp))
+        {
+            w.WriteLine(stamp);
+            w.WriteLine("B\t" + EncodeGlobals(index.RootGlobals));
+            foreach (var (proj, sets) in index.Globals)
+            {
+                foreach (var g in sets)
+                {
+                    w.WriteLine($"G\t{proj}\t{g}");
+                }
+            }
+
+            foreach (var (proj, refs) in index.References)
+            {
+                foreach (var r in refs)
+                {
+                    w.WriteLine($"R\t{proj}\t{r}");
+                }
+            }
+
+            foreach (var (file, owners) in index.Owners)
+            {
+                foreach (var (proj, rels) in owners)
+                {
+                    w.WriteLine($"O\t{file}\t{proj}\t{string.Join(',', rels)}");
+                }
+            }
+        }
+
+        File.Move(tmp, path, overwrite: true);
+        Cli.Log($"indexed the last full build: {index.Owners.Count} files owned by {index.Globals.Count} projects ({sw.Elapsed.TotalSeconds:F1}s)");
+        return index;
+    }
+
+    static Index ReadIndex(string path)
+    {
+        var index = new Index();
+        foreach (var line in File.ReadLines(path).Skip(1))
+        {
+            var f = line.Split('\t');
+            switch (f[0])
+            {
+                case "B": index.RootGlobals = DecodeGlobals(f[1]); break;
+                case "G": AddGlobals(index, f[1], f[2]); break;
+                case "R": Add(index.References, f[1], f[2]); break;
+                case "O":
+                    if (!index.Owners.TryGetValue(f[1], out var owners))
+                    {
+                        index.Owners[f[1]] = owners = new(StringComparer.Ordinal);
+                    }
+
+                    owners[f[2]] = new(f[3].Split(','), StringComparer.Ordinal);
+                    break;
+            }
+        }
+
+        return index;
+    }
+
+    static string EncodeGlobals(IDictionary<string, string> g) => string.Join('\u001f', g.Select(kv => kv.Key + "=" + kv.Value));
+
+    static SortedDictionary<string, string> DecodeGlobals(string s) =>
+        new(s.Split('\u001f', StringSplitOptions.RemoveEmptyEntries).Select(kv => kv.Split('=', 2)).ToDictionary(kv => kv[0], kv => kv[1]), StringComparer.Ordinal);
+
+    static void AddGlobals(Index index, string proj, string encoded)
+    {
+        if (!index.Globals.TryGetValue(proj, out var sets))
+        {
+            index.Globals[proj] = sets = new(StringComparer.Ordinal);
+        }
+
+        sets.Add(encoded);
+    }
+
+    static void Add(Dictionary<string, HashSet<string>> map, string key, string value)
+    {
+        if (!map.TryGetValue(key, out var set))
+        {
+            map[key] = set = new(StringComparer.Ordinal);
+        }
+
+        set.Add(value);
+    }
+
+    public static Index ExtractIndex(string wt, string binlog)
+    {
+        string root = Path.GetFullPath(wt).TrimEnd('/') + "/";
+        var build = SL.BinaryLog.ReadBuild(binlog);
+        var index = new Index();
+        var exists = new Dictionary<string, bool>(StringComparer.Ordinal);
+        var evalGlobals = new Dictionary<int, SortedDictionary<string, string>>();
+
+        string? Rel(string dir, string spec)
+        {
+            if (spec.Length == 0 || spec.Contains(';') || spec.Contains('*') || spec.Contains('$'))
+            {
+                return null;
+            }
+
+            string full;
+            try
+            {
+                full = Path.GetFullPath(Path.Combine(dir, spec.Replace('\\', '/')));
+            }
+            catch (Exception e) when (e is ArgumentException or NotSupportedException or PathTooLongException)
+            {
+                return null;
+            }
+
+            if (!full.StartsWith(root, StringComparison.Ordinal))
+            {
+                return null;
+            }
+
+            string rel = full[root.Length..];
+            if (rel.StartsWith("artifacts/", StringComparison.Ordinal) || rel.StartsWith(".dotnet/", StringComparison.Ordinal) || rel.StartsWith(".git/", StringComparison.Ordinal))
+            {
+                return null;
+            }
+
+            if (!exists.TryGetValue(rel, out bool e2))
+            {
+                exists[rel] = e2 = File.Exists(full);
+            }
+
+            return e2 ? rel : null;
+        }
+
+        void Own(string file, string proj, string relation)
+        {
+            if (!index.Owners.TryGetValue(file, out var owners))
+            {
+                index.Owners[file] = owners = new(StringComparer.Ordinal);
+            }
+
+            if (!owners.TryGetValue(proj, out var rels))
+            {
+                owners[proj] = rels = new(StringComparer.Ordinal);
+            }
+
+            rels.Add(relation);
+        }
+
+        foreach (var ev in build.EvaluationFolder.Children.OfType<SL.ProjectEvaluation>())
+        {
+            if (ev.ProjectFile is not { } projectFile || !projectFile.StartsWith(root, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            string proj = projectFile[root.Length..];
+            string projDir = Path.GetDirectoryName(projectFile)!;
+            var propsFolder = ev.FindChild<SL.Folder>("Properties");
+            var globals = new SortedDictionary<string, string>(StringComparer.Ordinal);
+            foreach (var p in propsFolder?.FindChild<SL.Folder>("Global")?.Children.OfType<SL.Property>() ?? [])
+            {
+                globals[p.Name] = p.Value;
+            }
+
+            if (s_restoreGlobals.Any(globals.ContainsKey))
+            {
+                continue;
+            }
+
+            if (proj == "Build.proj" && globals.ContainsKey("__BuildPhase"))
+            {
+                index.RootGlobals = globals;
+            }
+
+            evalGlobals[ev.Id] = globals;
+
+            foreach (var group in ev.FindChild<SL.Folder>("Items")?.Children.OfType<SL.NamedNode>() ?? [])
+            {
+                if (group is not SL.TreeNode tree)
+                {
+                    continue;
+                }
+
+                foreach (var item in tree.Children.OfType<SL.Item>())
+                {
+                    if (Rel(projDir, item.Text) is { } file)
+                    {
+                        Own(file, proj, group.Name);
+                        if (group.Name == "ProjectReference")
+                        {
+                            Add(index.References, proj, file);
+                        }
+                    }
+                }
+            }
+
+            foreach (var p in propsFolder?.Children.OfType<SL.Property>() ?? [])
+            {
+                if (p.Value is { } v && v.StartsWith(root, StringComparison.Ordinal) && Rel(projDir, v) is { } file && file != proj)
+                {
+                    Own(file, proj, "property");
+                }
+            }
+
+            var pending = new Stack<SL.BaseNode>(ev.Children);
+            while (pending.TryPop(out var node))
+            {
+                if (node is SL.Import import && import.ImportedProjectFilePath is { } imported && Rel(projDir, imported) is { } file)
+                {
+                    Own(file, proj, "import");
+                }
+
+                if (node is SL.TreeNode t && node is not SL.Folder { Name: "Items" or "Properties" })
+                {
+                    foreach (var c in t.Children)
+                    {
+                        pending.Push(c);
+                    }
+                }
+            }
+        }
+
+        // Replay exactly the Build invocations the full build executed (usually inner builds with the
+        // TargetFramework the traversal chose); the outer evaluations also include target frameworks
+        // that the full build never compiled.
+        build.VisitAllChildren<SL.Project>(p =>
+        {
+            if (p.ProjectFile is { } file && file.StartsWith(root, StringComparison.Ordinal)
+                && (p.EntryTargets is not { Count: > 0 } targets || targets.Contains("Build"))
+                && evalGlobals.TryGetValue(p.EvaluationId, out var globals))
+            {
+                AddGlobals(index, file[root.Length..], EncodeGlobals(globals));
+            }
+        });
+
+        return index;
+    }
+
+    // ------------------------------------------------------------ test index (evaluation of tests.proj)
+
+    static TestIndex LoadTestIndex(string wt, string head, Index index, SortedSet<string> changed)
+    {
+        // Evaluation results only depend on build logic and on which files exist (globs), so edits to
+        // existing files reuse the index.
+        var logic = changed.Where(f => s_buildLogicExtensions.Contains(Path.GetExtension(f)) && File.Exists(Path.Combine(wt, f))).ToList();
+        var key = new StringBuilder($"v{IndexVersion}\n{head}\n{EncodeGlobals(index.RootGlobals)}\n");
+        var atHead = changed.Count == 0 ? [] : Cli.GitOut(wt, ["ls-tree", "-r", "--name-only", "-z", head, "--", .. changed.Select(f => ":(literal)" + f)]).Split('\0', StringSplitOptions.RemoveEmptyEntries).ToHashSet(StringComparer.Ordinal);
+        foreach (var f in changed.Where(f => !atHead.Contains(f) || !File.Exists(Path.Combine(wt, f))))
+        {
+            key.Append(f).Append('\n');
+        }
+
+        foreach (var (f, oid) in logic.Zip(RestoreFingerprint.HashObjects(wt, logic)))
+        {
+            key.Append(f).Append(' ').Append(oid).Append('\n');
+        }
+
+        string stamp = "#" + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(key.ToString())))[..24];
+        string path = TestIndexPath(wt);
+        if (!File.Exists(path) || File.ReadLines(path).FirstOrDefault() != stamp)
+        {
+            var sw = Stopwatch.StartNew();
+            var lines = GenerateTestIndex(wt, index);
+            File.WriteAllLines(path, [stamp, .. lines]);
+            Cli.Log($"indexed the library test projects ({sw.Elapsed.TotalSeconds:F1}s)");
+        }
+
+        var tests = new TestIndex();
+        string root = Path.GetFullPath(wt).TrimEnd('/') + "/";
+        string R(string p) => p.StartsWith(root, StringComparison.Ordinal) ? p[root.Length..] : p;
+        foreach (var line in File.ReadLines(path).Skip(1))
+        {
+            var f = line.Split('\t');
+            switch (f[0])
+            {
+                case "T": tests.Projects.Add(R(f[1])); break;
+                case "I": Add(tests.Owners, R(f[2]), R(f[1])); break;
+                case "R": Add(tests.References, R(f[1]), R(f[2])); break;
+            }
+        }
+
+        return tests;
+    }
+
+    static List<string> GenerateTestIndex(string wt, Index index)
+    {
+        string dir = Dir(wt);
+        Directory.CreateDirectory(dir);
+        var globals = TestGlobals(index);
+        var (rc, output) = Cli.Capture(wt, DotnetPath(wt),
+            ["msbuild", "src/libraries/tests.proj", "-getItem:ProjectReference", "-nologo", .. globals.Select(kv => $"-p:{kv.Key}={MSBuildEscape(kv.Value)}")]);
+        if (rc != 0)
+        {
+            throw new ToolException($"cannot list the library test projects:\n{output}");
+        }
+
+        using var doc = JsonDocument.Parse(output[output.IndexOf('{')..]);
+        var testProjects = doc.RootElement.GetProperty("Items").GetProperty("ProjectReference").EnumerateArray()
+            .Select(e => e.GetProperty("FullPath").GetString()!).Distinct(StringComparer.Ordinal).ToList();
+
+        File.WriteAllText(Path.Combine(dir, "index-inner.targets"), """
+            <Project>
+              <!-- Skip target frameworks that don't apply to this TargetOS (e.g. a -browser test on osx, or
+                   net481 off Windows); test projects may not be restored, so package targets aren't available. -->
+              <PropertyGroup>
+                <_BaselineBuildIndexPlatform Condition="$(TargetFramework.Contains('-'))">$([System.Text.RegularExpressions.Regex]::Replace('$(TargetFramework)', '^[^-]*-', ''))</_BaselineBuildIndexPlatform>
+                <_BaselineBuildIndexApplies>true</_BaselineBuildIndexApplies>
+                <_BaselineBuildIndexApplies Condition="'$(_BaselineBuildIndexPlatform)' != '' and '$(_BaselineBuildIndexPlatform)' != '$(TargetOS)' and !('$(_BaselineBuildIndexPlatform)' == 'unix' and '$(TargetsUnix)' == 'true')">false</_BaselineBuildIndexApplies>
+                <_BaselineBuildIndexApplies Condition="$(TargetFramework.StartsWith('net4')) and '$(TargetOS)' != 'windows'">false</_BaselineBuildIndexApplies>
+              </PropertyGroup>
+              <Target Name="BaselineBuildIndex" Returns="@(_BaselineBuildIndexLine)">
+                <ItemGroup Condition="'$(_BaselineBuildIndexApplies)' == 'true'">
+                  <_BaselineBuildIndexLine Include="@(Compile->'I%09$(MSBuildProjectFullPath)%09%(FullPath)');@(EmbeddedResource->'I%09$(MSBuildProjectFullPath)%09%(FullPath)');@(None->'I%09$(MSBuildProjectFullPath)%09%(FullPath)');@(Content->'I%09$(MSBuildProjectFullPath)%09%(FullPath)');@(AdditionalFiles->'I%09$(MSBuildProjectFullPath)%09%(FullPath)')" />
+                  <_BaselineBuildIndexLine Include="@(ProjectReference->'R%09$(MSBuildProjectFullPath)%09%(FullPath)')" />
+                </ItemGroup>
+              </Target>
+            </Project>
+            """);
+        File.WriteAllText(Path.Combine(dir, "index-outer.targets"), """
+            <Project>
+              <!-- Only the target frameworks the build and Test targets pick for this TargetOS. -->
+              <PropertyGroup>
+                <_BaselineBuildIndexDependsOn Condition="'$(DotNetBuildTasksTargetFrameworkAssembly)' != ''">GetProjectWithBestTargetFrameworks</_BaselineBuildIndexDependsOn>
+              </PropertyGroup>
+              <Target Name="BaselineBuildIndex" DependsOnTargets="$(_BaselineBuildIndexDependsOn)" Returns="@(_BaselineBuildIndexLine)">
+                <ItemGroup Condition="'$(_BaselineBuildIndexDependsOn)' == ''">
+                  <_BaselineBuildIndexTfm Include="$(TargetFrameworks)" />
+                  <InnerBuildProjectsWithBestTargetFramework Include="$(MSBuildProjectFullPath)" AdditionalProperties="TargetFramework=%(_BaselineBuildIndexTfm.Identity)" />
+                </ItemGroup>
+                <MSBuild Projects="@(InnerBuildProjectsWithBestTargetFramework)" Targets="BaselineBuildIndex">
+                  <Output TaskParameter="TargetOutputs" ItemName="_BaselineBuildIndexLine" />
+                </MSBuild>
+              </Target>
+            </Project>
+            """);
+
+        var hooks = new SortedDictionary<string, string>(globals, StringComparer.Ordinal)
+        {
+            ["CustomAfterMicrosoftCommonTargets"] = Path.Combine(dir, "index-inner.targets"),
+            ["CustomAfterMicrosoftCommonCrossTargetingTargets"] = Path.Combine(dir, "index-outer.targets"),
+        };
+
+        // Test support projects (TestUtilities, ...) aren't in tests.proj or the full build; follow their
+        // references too, a few levels deep.
+        var lines = testProjects.Select(t => "T\t" + t).ToList();
+        var indexed = new HashSet<string>(StringComparer.Ordinal);
+        var batch = testProjects;
+        string root = Path.GetFullPath(wt).TrimEnd('/') + "/";
+        for (int depth = 0; depth < 4 && batch.Count > 0; depth++)
+        {
+            indexed.UnionWith(batch);
+            string outFile = Path.Combine(dir, "test-index.out");
+            WriteDriver(Path.Combine(dir, "test-index.proj"), batch, hooks, "BaselineBuildIndex", outFile);
+            (rc, output) = Cli.Capture(wt, DotnetPath(wt), "msbuild", Path.Combine(dir, "test-index.proj"), "-t:Run", "-m", "-nologo", "-v:q");
+            if (rc != 0)
+            {
+                throw new ToolException($"cannot index the library test projects:\n{output}");
+            }
+
+            var batchLines = File.ReadAllLines(outFile);
+            lines.AddRange(batchLines);
+            batch = batchLines.Where(l => l.StartsWith("R\t", StringComparison.Ordinal)).Select(l => l.Split('\t')[2])
+                .Where(r => !indexed.Contains(r) && File.Exists(r) && !(r.StartsWith(root, StringComparison.Ordinal) && index.Globals.ContainsKey(r[root.Length..])))
+                .Distinct(StringComparer.Ordinal).ToList();
+        }
+
+        return lines;
+    }
+
+    // How tests.proj builds test projects: the root build's properties plus the traversal's.
+    static SortedDictionary<string, string> TestGlobals(Index index)
+    {
+        var g = new SortedDictionary<string, string>(index.RootGlobals, StringComparer.Ordinal)
+        {
+            ["BuildAllProjects"] = "true",
+        };
+        return g;
+    }
+
+    static string DotnetPath(string wt) => Path.Combine(wt, ".dotnet", "dotnet");
+
+    static string MSBuildEscape(string s)
+    {
+        var sb = new StringBuilder();
+        foreach (char c in s)
+        {
+            if (c is '%' or ';' or '$' or '@' or '\'' or '(' or ')' or '*' or '?')
+            {
+                sb.Append('%').Append(((int)c).ToString("X2"));
+            }
+            else
+            {
+                sb.Append(c);
+            }
+        }
+
+        return sb.ToString();
+    }
+
+    static string PropertiesMetadata(IDictionary<string, string> globals) =>
+        string.Join(';', globals.Select(kv => kv.Key + "=" + MSBuildEscape(kv.Value)));
+
+    // A project without an SDK, so it imports nothing; each listed project is built with exactly the
+    // given global properties.
+    static void WriteDriver(string path, IEnumerable<string> projects, IDictionary<string, string> globals, string targets, string? outFile)
+    {
+        var ns = System.Xml.Linq.XNamespace.None;
+        var items = new System.Xml.Linq.XElement("ItemGroup",
+            projects.Select(p => new System.Xml.Linq.XElement("_Project",
+                new System.Xml.Linq.XAttribute("Include", MSBuildEscape(p)),
+                new System.Xml.Linq.XElement("Properties", PropertiesMetadata(globals)))));
+        var msbuild = new System.Xml.Linq.XElement("MSBuild",
+            new System.Xml.Linq.XAttribute("Projects", "@(_Project)"),
+            new System.Xml.Linq.XAttribute("Targets", targets),
+            new System.Xml.Linq.XAttribute("BuildInParallel", "true"));
+        var target = new System.Xml.Linq.XElement("Target", new System.Xml.Linq.XAttribute("Name", "Run"), msbuild);
+        if (outFile is not null)
+        {
+            msbuild.Add(new System.Xml.Linq.XElement("Output", new System.Xml.Linq.XAttribute("TaskParameter", "TargetOutputs"), new System.Xml.Linq.XAttribute("ItemName", "_Line")));
+            target.Add(new System.Xml.Linq.XElement("WriteLinesToFile",
+                new System.Xml.Linq.XAttribute("File", MSBuildEscape(outFile)),
+                new System.Xml.Linq.XAttribute("Lines", "@(_Line)"),
+                new System.Xml.Linq.XAttribute("Overwrite", "true")));
+        }
+
+        new System.Xml.Linq.XDocument(new System.Xml.Linq.XElement(ns + "Project", items, target)).Save(path);
+    }
+
+    // ------------------------------------------------------------ execution
+
+    public static void Explain(Plan plan, bool wantTests)
+    {
+        if (plan.FullReason is not null)
+        {
+            Cli.Log($"full build: {plan.FullReason}");
+            return;
+        }
+
+        if (plan.Changed.Count == 0)
+        {
+            Cli.Log("scoped build: no files changed since the last full build; nothing to build");
+            return;
+        }
+
+        Cli.Log($"scoped build: {plan.Changed.Count} files changed since the last full build or compiled by a scoped build ({string.Join(", ", plan.Changed.Take(5))}{(plan.Changed.Count > 5 ? ", ..." : "")})");
+        foreach (var p in plan.Products)
+        {
+            Cli.Log($"  build {p}");
+        }
+
+        if (plan.TestOnly.Count > 0)
+        {
+            Cli.Log($"  {plan.TestOnly.Count} changed files are only inputs of test projects");
+        }
+
+        if (wantTests)
+        {
+            foreach (var t in plan.Tests)
+            {
+                Cli.Log($"  test  {t}");
+            }
+
+            if (plan.Tests.Count == 0)
+            {
+                Cli.Log("  no test project is affected");
+            }
+        }
+    }
+
+    public static int Run(string wt, Plan plan, bool wantTests, Action<ProcessStartInfo> configure)
+    {
+        var st = LoadState(wt)!;
+        if (plan.Products.Count > 0)
+        {
+            // Recorded first: if the build fails half way, reverting the edit must still rebuild.
+            st.ScopedFiles.UnionWith(plan.Changed.Where(f => plan.Index!.Owners.ContainsKey(f)));
+            st.ScopedBuilds++;
+            SaveState(wt, st);
+            string proj = Path.Combine(Dir(wt), "scope.proj");
+            var builds = plan.Products.SelectMany(p => plan.Index!.Globals[p].Select(g => (Path: Path.Combine(wt, p), Globals: DecodeGlobals(g)))).ToList();
+            WriteDriver(proj, builds.Select(b => b.Path), new Dictionary<string, string>(), "Build", null);
+            RewriteProperties(proj, builds.Select(b => b.Globals).ToList());
+            int rc = RunMSBuild(wt, proj, "scope", restore: false, configure);
+            if (rc != 0)
+            {
+                return rc;
+            }
+
+            Cli.Log("note: the scoped build updates the libraries in testhost and the runtime pack layout, but not R2R images, installers or host tests; use --full for those");
+        }
+
+        if (!wantTests || plan.Tests.Count == 0)
+        {
+            return 0;
+        }
+
+        string testProj = Path.Combine(Dir(wt), "scope-tests.proj");
+        WriteDriver(testProj, plan.Tests.Select(p => Path.Combine(wt, p)), TestGlobals(plan.Index!), "Build;Test", null);
+        AddRestoreTarget(testProj);
+        return RunMSBuild(wt, testProj, "scope-tests", restore: true, configure);
+    }
+
+    static void RewriteProperties(string proj, List<SortedDictionary<string, string>> perProject)
+    {
+        var doc = System.Xml.Linq.XDocument.Load(proj);
+        foreach (var (item, globals) in doc.Root!.Element("ItemGroup")!.Elements("_Project").Zip(perProject))
+        {
+            item.Element("Properties")!.Value = PropertiesMetadata(globals);
+        }
+
+        doc.Save(proj);
+    }
+
+    static void AddRestoreTarget(string proj)
+    {
+        var doc = System.Xml.Linq.XDocument.Load(proj);
+        doc.Root!.Add(new System.Xml.Linq.XElement("Target", new System.Xml.Linq.XAttribute("Name", "Restore"),
+            new System.Xml.Linq.XElement("MSBuild",
+                new System.Xml.Linq.XAttribute("Projects", "@(_Project)"),
+                new System.Xml.Linq.XAttribute("Targets", "Restore"))));
+        var run = doc.Root.Elements("Target").First(t => (string?)t.Attribute("Name") == "Run").Element("MSBuild")!;
+        run.SetAttributeValue("ContinueOnError", "ErrorAndContinue");
+        doc.Save(proj);
+    }
+
+    static int RunMSBuild(string wt, string proj, string name, bool restore, Action<ProcessStartInfo> configure)
+    {
+        string binlog = Path.Combine(wt, "artifacts", "log", "baseline-build", name + ".binlog");
+        Directory.CreateDirectory(Path.GetDirectoryName(binlog)!);
+        List<string> args = ["msbuild", proj, "-t:Run", "-m", "-nr:false", "-nologo", "-v:m", $"-bl:{binlog}", .. restore ? new[] { "-restore" } : []];
+        Cli.Log($"{DotnetPath(wt)} {string.Join(' ', args)}");
+        var psi = new ProcessStartInfo(DotnetPath(wt)) { WorkingDirectory = wt, UseShellExecute = false };
+        foreach (var a in args)
+        {
+            psi.ArgumentList.Add(a);
+        }
+
+        configure(psi);
+        using var proc = Process.Start(psi)!;
+        proc.WaitForExit();
+        return proc.ExitCode;
+    }
+
+    public static string Describe(string wt)
+    {
+        var st = LoadState(wt);
+        if (st is null)
+        {
+            return "no full build recorded; the next build-worktree does a full build";
+        }
+
+        string scoped = st.ScopedBuilds == 0 ? "" : $"; {st.ScopedBuilds} scoped builds since, covering {st.ScopedFiles.Count} files";
+        return $"last full build {st.Time.ToLocalTime():yyyy-MM-dd HH:mm} at {st.Head[..11]} ({st.Profile}){scoped}";
     }
 }

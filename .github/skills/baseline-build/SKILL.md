@@ -64,6 +64,43 @@ environment variables. Otherwise `eng/wasm/WasmToolCache.props` reads those file
 protection running the reads made every evaluation about 4.5 times slower, so a no-op build took
 55 seconds instead of 26.
 
+### Scoped builds
+
+`build-worktree` without `--` arguments builds only what the edits since the last full build affect.
+A full `build-worktree` (with `-bl`) records the git state of the worktree and keeps its binary log.
+The next `build-worktree` takes the files whose content differs from that state and maps each one to
+the projects that read it, using every evaluated item, every property whose value is a file under the
+repo, and every import recorded in the binlog. It then runs one MSBuild invocation over the affected library
+implementation projects, with exactly the global properties the full build used for them (for
+multi-targeted libraries that is the inner `TargetFramework=net12.0` build, not every target
+framework). A one-line library edit takes about 5-10 seconds instead of 165-220. `--dry-run` prints
+the plan and the reason for each decision.
+
+It falls back to a full build when it can't prove a scoped build is enough:
+
+- there is no recorded full build, or it used other profile arguments, or its binlog can't be read;
+- more than 400 files changed;
+- a changed file is build logic (`.props`, `.targets`, `.proj`, `.csproj`, `.projitems`, ...), or
+  is imported by a project;
+- a changed file is read by anything other than a library implementation project under
+  `src/libraries/*/src/` with a reference assembly (native code, CoreLib, the host, ref projects,
+  tools), or by a project the full build didn't build directly;
+- a new or unowned file is not an input of a library test project.
+
+Files a scoped build compiled stay in scope until the next full build, so reverting an edit rebuilds
+its projects again. A scoped build does not update R2R images, the shared framework packs,
+installers or host tests; run `build-worktree --full` before depending on those. Passing build.sh
+arguments after `--` always runs exactly that build and doesn't change the recorded state.
+
+`--test` also builds and runs the tests for the files edited since the last full build: test
+projects that contain an edited file, the edited library's own `tests/` projects, and test projects
+whose test or test-support project references reach an edited library. Test projects that only see
+the library through another library or the shared framework are **not** selected; run them
+explicitly when an edit can change their behavior. Test-only edits are built and run only with
+`--test`. The first `--test` after a full build evaluates all library test projects to build its
+index (10-15 seconds), and a test project built for the first time takes as long as a cold build of
+it (minutes for large ones such as `System.Text.Json.Tests`).
+
 All commands go through the wrapper. Use the same profile arguments the snapshot was built with:
 
 | Profile | Build arguments |
@@ -83,11 +120,15 @@ $S seed-worktree [--force] [--snapshot <id>]
 # Or create a new worktree at the newest snapshot's commit and seed it:
 $S seed-worktree ../my-feature --branch my-feature
 
-# Build. Without arguments this is ./build.sh clr+libs+host -c release -rc checked -build.
+# Build. Without arguments this builds only the libraries affected by edits since the last full
+# build, or runs ./build.sh clr+libs+host -c release -rc checked -build when it can't scope.
 # Other build.sh arguments go after --; restore is still decided automatically.
 # If you pass an action yourself (-restore, -build, -rebuild, -clean, ...), it is used as-is.
 $S build-worktree
 $S build-worktree -- clr.runtime+libs -c release -rc checked
+$S build-worktree --test         # also build and run the tests affected by the edits
+$S build-worktree --full         # always run the full profile build
+$S build-worktree --dry-run      # print the scope or full-build decision and the restore decision
 $S build-worktree --restore      # force a restore
 $S build-worktree --exec -- ./build.sh host.tests -test   # any other heavy command, in a slot
 
@@ -158,9 +199,9 @@ Locks use OS file locks (`flock` on Unix), so a crashed process never leaves a s
   commit builds in 31-33 seconds with 0 ninja steps. Never use it for shipping builds. Switching
   into stable mode costs about 60 seconds and switching out about 260 seconds, because both
   invalidate the stamped outputs.
-- A one-line library edit still takes 165-220 seconds with a full `build-worktree`, mostly ILLink,
-  ApiCompat and R2R. For library loops, build the library project directly; scoped builds (M3) are
-  the next step.
+- A one-line library edit takes 165-220 seconds with a full build, mostly ILLink, ApiCompat and
+  R2R. [Scoped builds](#scoped-builds) avoid that for library edits; anything else (native code,
+  CoreLib, build logic) still builds everything.
 - Precompiled headers embed absolute header paths, so `seed-worktree` recompiles them in place (a few
   seconds) and keeps their timestamps. Without that, the first edit to a `.cpp` in a PCH target
   fails with `redefinition of ...` errors.
@@ -175,6 +216,7 @@ Locks use OS file locks (`flock` on Unix), so a crashed process never leaves a s
 
 ## Tests
 
-`test-baseline-build.sh [filter]` tests locking, slots, restore decisions, relocation and the wrapper's choice of `dotnet` against
-a temporary state root and fake repos (filters: `restore`, `lock`, `reloc`, `wrapper`). It takes about a
+`test-baseline-build.sh [filter]` tests locking, slots, restore decisions, scoped-build bookkeeping, relocation and the
+wrapper's choice of `dotnet` against a temporary state root and fake repos (filters: `restore`, `scope`, `lock`,
+`reloc`, `wrapper`). It does not cover project or test selection, which needs a real build's binlog. It takes about a
 minute and needs `cmake` and `ninja` for the relocation tests.

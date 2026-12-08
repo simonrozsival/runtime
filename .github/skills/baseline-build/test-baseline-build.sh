@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Self-contained tests for baseline-build.cs: worktree locking and heavy-build slots, restore-skip
-# decisions, artifact relocation, and the wrapper's choice of dotnet host. Uses a temporary state root and fake repos with a fake build.sh,
+# decisions, scoped-build bookkeeping, artifact relocation, and the wrapper's choice of dotnet host. Uses a temporary state root and fake repos with a fake build.sh,
 # so it never touches ~/.dotnet-runtime and runs in about a minute.
 #
 #   .github/skills/baseline-build/test-baseline-build.sh [filter]
@@ -10,14 +10,14 @@ TOOL="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/baseline-build.sh"
 FILTER="${1:-}"
 T="$(mktemp -d "${TMPDIR:-/tmp}/bbtest.XXXXXX")"
 T="$(cd "$T" && pwd -P)"
-trap 'rm -rf "$T"' EXIT
+trap '[[ -n "${KEEP:-}" ]] || rm -rf "$T"' EXIT
 
 export BASELINE_BUILD_ROOT="$T/root" BASELINE_BUILD_REFRESH_HOURS=0 NUGET_PACKAGES="$T/packages"
 unset BASELINE_BUILD_SLOT_HELD BASELINE_BUILD_SLOTS
 
 pass=0 fail=0
 ok() { echo "  ok: $*"; pass=$((pass + 1)); }
-bad() { echo "  FAIL: $*"; fail=$((fail + 1)); }
+bad() { echo "  FAIL: $*"; sed "s|^|    |" "$T/last.log" | tail -5; fail=$((fail + 1)); }
 check() { if eval "$2"; then ok "$1"; else bad "$1"; fi; }
 want() { [[ -z "$FILTER" || "$1" == *"$FILTER"* ]]; }
 
@@ -49,6 +49,9 @@ if [[ " $* " == *" -restore "* ]]; then
     echo '{}' > "$wt/artifacts/obj/lib/project.assets.json"
     printf '{"version":2,"success":true,"expectedPackageFiles":["%s"]}' "$pkg/foo.1.0.0.nupkg.sha512" > "$wt/artifacts/obj/lib/project.nuget.cache"
     [[ -n "${FAKE_EDIT_DURING_RESTORE:-}" ]] && echo "<!-- edited -->" >> "$wt/Directory.Build.props"
+fi
+if [[ -n "${FAKE_BINLOG:-}" ]]; then
+    mkdir -p "$wt/artifacts/log/Release" && echo fake > "$wt/artifacts/log/Release/Build.binlog"
 fi
 sleep "${FAKE_SLEEP:-0}"
 rm -f "$wt/artifacts/.inflight/$$" "$FAKE_GLOBAL_INFLIGHT/$$"
@@ -105,6 +108,33 @@ if want restore; then
     build "$R" --no-restore; check "--no-restore skips restore" '! restored "$R"'
     rm -rf "$R/.dotnet/sdk/9.9.9"
     build "$R"; check "a missing SDK restores (fails closed)" 'restored "$R"'
+fi
+
+if want scope; then
+    echo "scoped builds"
+    S="$T/s"; make_repo "$S"
+    calls() { wc -l < "$S/artifacts/calls.log"; }
+    sb() { bb "$S" build-worktree "$@" > "$T/last.log" 2>&1; }
+    sb; check "a full build without a binary log is not recorded" 'grep -q "produced no binary log" "$T/last.log"'
+    sb --dry-run; check "...so the next build is full" 'grep -q "full build: there is no record" "$T/last.log"'
+    echo "class A { int y; }" > "$S/src/lib/A.cs"
+    export FAKE_BINLOG=1
+    sb; check "a full build with a binary log is recorded" 'grep -q "recorded the full build" "$T/last.log"'
+    n=$(calls)
+    sb; check "no changes since the full build skips build.sh" 'grep -q "no files changed" "$T/last.log" && [[ $(calls) -eq $n ]]'
+    echo "class A { int z; }" > "$S/src/lib/A.cs"; echo "class A { int y; }" > "$S/src/lib/A.cs"
+    sb --dry-run; check "a file dirty during the full build and edited back is unchanged" 'grep -q "no files changed" "$T/last.log"'
+    git -C "$S" -c user.name=t -c user.email=t@t commit -qam edit
+    sb --dry-run; check "committing an already built edit is unchanged" 'grep -q "no files changed" "$T/last.log"'
+    bb "$S" build-worktree -- -subset fake > "$T/last.log" 2>&1
+    check "build.sh arguments build exactly what was asked" '[[ $(calls) -eq $((n + 1)) ]] && [[ "$(tail -1 "$S/artifacts/calls.log")" == "-subset fake "* ]]'
+    sb --dry-run; check "...and keep the full-build record" 'grep -q "no files changed" "$T/last.log"'
+    sb --full; check "--full runs build.sh" '[[ $(calls) -eq $((n + 2)) ]]'
+    echo "<Project />" > "$S/src/lib/new.props"
+    sb --dry-run; check "an unreadable binary log falls back to a full build" 'grep -q "full build: cannot read the binary log" "$T/last.log"'
+    rm "$S/src/lib/new.props"
+    bb "$S" status > "$T/last.log" 2>&1; check "status reports the scope state" 'grep -q "full build" "$T/last.log"'
+    unset FAKE_BINLOG
 fi
 
 if want lock; then
