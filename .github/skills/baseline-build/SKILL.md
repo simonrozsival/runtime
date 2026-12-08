@@ -101,10 +101,11 @@ edits) this selection is complete. It is not complete when an affected library s
 shared framework (`artifacts/bin/testhost/*/shared/Microsoft.NETCore.App`, which includes most
 `System.*` libraries and some `Microsoft.Extensions.*Abstractions`): every test project runs on
 testhost and can load it without any reference. Then `--test` runs the focused tests (the closure
-without other libraries) first and, if they pass, all other library test projects for this OS (about
-290; a long run). `--test --focused` stops after the focused tests and prints a warning with the
-number of test projects it did not run: use it for fast iteration, and run the plain `--test` (or
-CI) before relying on the edit. Neither mode can see a library loaded only by file path or by
+without other libraries) first and, if they pass, the whole library test suite for this OS
+(`src/libraries/tests.proj`, the same set `build.sh libs.tests -test` runs; a long run, and tests that
+already fail on this machine also fail there). `--test --focused` stops after the focused tests and
+prints a warning that the rest was not run: use it for fast iteration, and run the plain `--test`
+(or CI) before relying on the edit. Neither mode can see a library loaded only by file path or by
 reflection from a non-framework location. Test-only edits are built and run only with `--test`.
 The first `--test` after a full build evaluates all library test projects to build its index (10-20
 seconds), and a test project built for the first time takes as long as a cold build of it (minutes

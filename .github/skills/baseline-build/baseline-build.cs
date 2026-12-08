@@ -2495,7 +2495,7 @@ static class Scope
 
     public sealed record Plan(
         string? FullReason, SortedSet<string> Changed, SortedSet<string> Products, SortedSet<string> TestOnly,
-        SortedSet<string> Tests, string? TestGap, SortedSet<string> MoreTests, Index? Index);
+        SortedSet<string> Tests, string? TestGap, Index? Index);
 
     public sealed class Index
     {
@@ -2621,7 +2621,7 @@ static class Scope
     public static Plan MakePlan(string wt, string profile, List<string> args, bool wantTests)
     {
         var empty = new SortedSet<string>(StringComparer.Ordinal);
-        Plan Full(string reason, SortedSet<string>? changed = null) => new(reason, changed ?? empty, empty, empty, empty, null, empty, null);
+        Plan Full(string reason, SortedSet<string>? changed = null) => new(reason, changed ?? empty, empty, empty, empty, null, null);
 
         var st = LoadState(wt);
         if (st is null || !File.Exists(BinlogPath(wt)))
@@ -2646,7 +2646,7 @@ static class Scope
 
         if (changed.Count == 0)
         {
-            return new(null, changed, empty, empty, empty, null, empty, null);
+            return new(null, changed, empty, empty, empty, null, null);
         }
 
         if (changed.Count > MaxChangedFiles)
@@ -2715,20 +2715,15 @@ static class Scope
         }
 
         var selected = new SortedSet<string>(StringComparer.Ordinal);
-        var more = new SortedSet<string>(StringComparer.Ordinal);
         string? gap = null;
         if (wantTests)
         {
             // Reverted files are rebuilt to restore the outputs, but don't select tests.
             var editedProducts = new SortedSet<string>(products.Where(p => edited.Any(f => index.Owners.TryGetValue(f, out var o) && o.ContainsKey(p))), StringComparer.Ordinal);
             gap = SelectTests(wt, tests!, index, edited, editedProducts, selected);
-            if (gap is not null)
-            {
-                more.UnionWith(tests!.Projects.Where(t => !selected.Contains(t)));
-            }
         }
 
-        return new(null, changed, products, testOnly, selected, gap, more, index);
+        return new(null, changed, products, testOnly, selected, gap, index);
     }
 
     static string? Ineligible(string wt, string project, Index index)
@@ -3338,7 +3333,7 @@ static class Scope
 
             if (plan.TestGap is not null)
             {
-                Cli.Log($"  the selection is not provably complete: {plan.TestGap}; {plan.MoreTests.Count} more library test projects may be affected");
+                Cli.Log($"  the selection is not provably complete: {plan.TestGap}; then runs the whole library test suite ({AllLibraryTests})");
             }
         }
     }
@@ -3379,26 +3374,32 @@ static class Scope
             }
         }
 
-        if (plan.TestGap is null || plan.MoreTests.Count == 0)
+        if (plan.TestGap is null)
         {
             return 0;
         }
 
         if (focused)
         {
-            Cli.Log($"warning: --focused: did not run {plan.MoreTests.Count} more library test projects that may be affected ({plan.TestGap}); the edit is not fully tested");
+            Cli.Log($"warning: --focused: did not run the whole library test suite ({AllLibraryTests}) although other tests may be affected: {plan.TestGap}; the edit is not fully tested");
             return 0;
         }
 
-        Cli.Log($"running the other {plan.MoreTests.Count} library test projects too, because {plan.TestGap} (--focused skips them)");
-        return RunTests(wt, plan, plan.MoreTests, "scope-tests-more", configure);
+        Cli.Log($"running the whole library test suite ({AllLibraryTests}) too, because {plan.TestGap} (--focused skips it)");
+        return RunTests(wt, plan, [AllLibraryTests], "scope-tests-all", configure);
     }
+
+    // The test projects build.sh libs.tests -test runs for this OS: it applies ProjectExclusions and
+    // skips projects with no target framework for it.
+    const string AllLibraryTests = "src/libraries/tests.proj";
 
     static int RunTests(string wt, Plan plan, IEnumerable<string> tests, string name, Action<ProcessStartInfo> configure)
     {
         string testProj = Path.Combine(Dir(wt), name + ".proj");
-        WriteDriver(testProj, tests.Select(p => Path.Combine(wt, p)), TestGlobals(plan.Index!), "Build;Test", null);
-        AddRestoreTarget(testProj);
+        var globals = TestGlobals(plan.Index!);
+        var paths = tests.Select(p => Path.Combine(wt, p)).ToList();
+        WriteDriver(testProj, paths, globals, "Build;Test", null);
+        AddRestoreTarget(testProj, paths, globals);
         return RunMSBuild(wt, testProj, name, restore: true, configure);
     }
 
@@ -3413,13 +3414,21 @@ static class Scope
         doc.Save(proj);
     }
 
-    static void AddRestoreTarget(string proj)
+    // Restores all projects in one static-graph NuGet restore of a traversal project, so the shared
+    // closure (TestUtilities, ...) is restored once and the projects are restored in parallel.
+    static void AddRestoreTarget(string proj, IEnumerable<string> projects, SortedDictionary<string, string> globals)
     {
+        string restoreProj = Path.ChangeExtension(proj, ".restore.proj");
+        new System.Xml.Linq.XDocument(new System.Xml.Linq.XElement("Project",
+            new System.Xml.Linq.XAttribute("Sdk", "Microsoft.Build.Traversal"),
+            new System.Xml.Linq.XElement("ItemGroup", projects.Select(p => new System.Xml.Linq.XElement("ProjectReference",
+                new System.Xml.Linq.XAttribute("Include", MSBuildEscape(p))))))).Save(restoreProj);
         var doc = System.Xml.Linq.XDocument.Load(proj);
         doc.Root!.Add(new System.Xml.Linq.XElement("Target", new System.Xml.Linq.XAttribute("Name", "Restore"),
             new System.Xml.Linq.XElement("MSBuild",
-                new System.Xml.Linq.XAttribute("Projects", "@(_Project)"),
-                new System.Xml.Linq.XAttribute("Targets", "Restore"))));
+                new System.Xml.Linq.XAttribute("Projects", MSBuildEscape(restoreProj)),
+                new System.Xml.Linq.XAttribute("Targets", "Restore"),
+                new System.Xml.Linq.XAttribute("Properties", PropertiesMetadata(globals)))));
         var run = doc.Root.Elements("Target").First(t => (string?)t.Attribute("Name") == "Run").Element("MSBuild")!;
         run.SetAttributeValue("ContinueOnError", "ErrorAndContinue");
         doc.Save(proj);
