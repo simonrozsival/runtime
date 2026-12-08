@@ -1,0 +1,55 @@
+<Project>
+  <!--
+    Overrides _GenerateCompileDependencyCache from Microsoft.Common.CurrentVersion.targets so that the
+    CoreCompileInputs.cache hash does not depend on the checkout location. The stock target hashes absolute
+    paths of @(Compile), @(ReferencePath) and resources, so copying artifacts/ into another checkout (for
+    example a different git worktree) changes every hash and reruns Csc and everything downstream of it.
+    Here paths under $(RepoRoot) are hashed relative to it; everything else matches the stock target.
+    Set UseRelocatableCompileCache=false to fall back to the stock target.
+  -->
+  <Target Name="_GenerateCompileDependencyCache"
+          Condition="'$(DesignTimeBuild)' != 'true' and '$(BuildingProject)' == 'true'"
+          DependsOnTargets="ResolveAssemblyReferences;_GenerateCompileInputs">
+    <PropertyGroup>
+      <_CoreCompileCacheRoot Condition="'$(UseRelocatableCompileCache)' != 'false'">$(RepoRoot)</_CoreCompileCacheRoot>
+    </PropertyGroup>
+
+    <ItemGroup>
+      <CustomAdditionalCompileInputs Include="$(IntermediateOutputPath)$(MSBuildProjectFile).CoreCompileInputs.cache" />
+      <_CoreCompileCachePath Include="@(Compile);@(ReferencePath)" />
+      <_CoreCompileCacheResource Include="@(_CoreCompileResourceInputs)" />
+    </ItemGroup>
+
+    <ItemGroup Condition="'$(_CoreCompileCacheRoot)' != ''">
+      <CoreCompileCache Include="@(_CoreCompileCachePath->Replace('$(_CoreCompileCacheRoot)', ''))" />
+      <CoreCompileCache Include="$(DefineConstants)" />
+      <CoreCompileCache Include="$(LangVersion)" />
+      <CoreCompileCache Include="$(Deterministic)" />
+      <CoreCompileCache Include="$(PathMap.Replace('$(_CoreCompileCacheRoot)', ''))" />
+      <CoreCompileCache Include="@(_CoreCompileCacheResource->Replace('$(_CoreCompileCacheRoot)', ''))" />
+    </ItemGroup>
+
+    <ItemGroup Condition="'$(_CoreCompileCacheRoot)' == ''">
+      <CoreCompileCache Include="@(_CoreCompileCachePath)" />
+      <CoreCompileCache Include="$(DefineConstants)" />
+      <CoreCompileCache Include="$(LangVersion)" />
+      <CoreCompileCache Include="$(Deterministic)" />
+      <CoreCompileCache Include="$(PathMap)" />
+      <CoreCompileCache Include="@(_CoreCompileCacheResource)" />
+    </ItemGroup>
+
+    <Hash ItemsToHash="@(CoreCompileCache)"
+          IgnoreCase="$([MSBuild]::ValueOrDefault(`$(CoreCompileCacheIgnoreCase)`, `true`))">
+      <Output TaskParameter="HashResult" PropertyName="CoreCompileDependencyHash" />
+    </Hash>
+
+    <WriteLinesToFile Lines="$(CoreCompileDependencyHash)"
+                      File="$(IntermediateOutputPath)$(MSBuildProjectFile).CoreCompileInputs.cache"
+                      Overwrite="true"
+                      WriteOnlyWhenDifferent="true" />
+
+    <ItemGroup>
+      <FileWrites Include="$(IntermediateOutputPath)$(MSBuildProjectFile).CoreCompileInputs.cache" />
+    </ItemGroup>
+  </Target>
+</Project>
