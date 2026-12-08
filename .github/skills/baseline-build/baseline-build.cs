@@ -1438,7 +1438,9 @@ static class RestoreFingerprint
         reasons.AddRange(Differences("ignored file", recorded.Ignored, current.Ignored));
         reasons.AddRange(Differences("environment variable", recorded.Env, current.Env));
         reasons.AddRange(Differences("external input", recorded.External, current.External));
-        var outputs = Differences("restore output", recorded.Outputs, current.Outputs).ToList();
+        // Restore outputs that appeared since (e.g. scoped test builds restoring test projects) don't
+        // invalidate what the recorded restore produced.
+        var outputs = Differences("restore output", recorded.Outputs, current.Outputs, includeAdded: false).ToList();
         if (outputs.Count > 0)
         {
             reasons.Add($"{outputs.Count} restore outputs differ from the last restore, e.g. {outputs[0]}");
@@ -1520,7 +1522,7 @@ static class RestoreFingerprint
         return fp;
     }
 
-    static IEnumerable<string> Differences(string what, IDictionary<string, string> before, IDictionary<string, string> after)
+    static IEnumerable<string> Differences(string what, IDictionary<string, string> before, IDictionary<string, string> after, bool includeAdded = true)
     {
         foreach (var (key, value) in before)
         {
@@ -1534,7 +1536,7 @@ static class RestoreFingerprint
             }
         }
 
-        foreach (var key in after.Keys.Where(k => !before.ContainsKey(k)))
+        foreach (var key in after.Keys.Where(k => includeAdded && !before.ContainsKey(k)))
         {
             yield return $"{what} {key} was added";
         }
