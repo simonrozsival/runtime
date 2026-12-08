@@ -90,14 +90,14 @@ static class Cli
             [--restore|--no-restore]     A full build runs ./build.sh with the seeded profile's arguments
             [-- <build.sh args>]         (or the given ones). Adds -build (skipping restore) only when a
                                          strict fingerprint of restore inputs (build args, every non-source
-                                         file, environment, SDK, NuGet config) and of the restore outputs
+                                         build file, environment, SDK, NuGet config) and of the restore outputs
                                          and restored packages matches the record of the last successful
                                          restore by build-worktree; otherwise restores. The first build
                                          after a seed always restores. A -build run that fails with a
                                          restore error is retried once with restore. --dry-run only prints
                                          the decision.
             --exec -- <cmd...>           Instead, run any heavy command (e.g. ./build.sh host.tests -test)
-                                         in a heavy-build slot, without the worktree lock or restore logic.
+                                         in a heavy-build slot and the worktree lock, without restore logic.
           status                         Show snapshots, builder and lock state.
           update-main                    Build <remote>/main (or <ref>) in the shared builder, publish a
             [--commit <ref>] [--wait]    snapshot and delete old unused ones (--keep, default 2). Normally
@@ -681,9 +681,20 @@ static class Cli
     // One build or seed at a time per worktree: concurrent restores clobber shared NuGet intermediates
     // and concurrent native builds race on the same CMake/ninja trees. The lock lives in the worktree's
     // git dir so it survives deleting artifacts/.
-    static FileStream LockWorktree(string wt)
+    // Set for children of `build-worktree --exec` to the git dir whose lock it holds, so a nested
+    // build-worktree in the same worktree does not wait for its own parent.
+    internal const string WorktreeLockHeldVariable = "BASELINE_BUILD_WORKTREE_LOCK_HELD";
+
+    static string WorktreeGitDir(string wt) => GitOut(wt, "rev-parse", "--absolute-git-dir").Trim();
+
+    static FileStream? LockWorktree(string wt)
     {
-        string gitDir = GitOut(wt, "rev-parse", "--absolute-git-dir").Trim();
+        string gitDir = WorktreeGitDir(wt);
+        if (Environment.GetEnvironmentVariable(WorktreeLockHeldVariable) == gitDir)
+        {
+            return null;
+        }
+
         return Locks.WaitExclusive(Path.Combine(gitDir, "baseline-build.lock"), $"another baseline-build command in {wt}");
     }
 
@@ -1222,8 +1233,9 @@ static class Cli
         }
     }
 
-    // Runs any heavy command (for example a long test run) in a machine-wide slot, without the worktree
-    // lock, so it can call back into build-worktree.
+    // Runs any heavy command (for example a long test run) in a machine-wide slot. Inside a worktree it
+    // also holds the worktree lock, so it never races a build of the same artifacts; nested
+    // build-worktree calls from the command reuse that lock.
     static int ExecWithSlot()
     {
         if (s_passthrough.Count == 0)
@@ -1231,6 +1243,8 @@ static class Cli
             throw new ToolException("usage: build-worktree --exec -- <command> [args...]");
         }
 
+        string? wt = FindTopLevel(s_cwd);
+        using var worktreeLock = wt is null ? null : LockWorktree(wt);
         using var slot = AcquireSlot(DefaultSlots());
         var psi = new ProcessStartInfo(s_passthrough[0]) { WorkingDirectory = s_cwd, UseShellExecute = false };
         foreach (var a in s_passthrough.Skip(1))
@@ -1239,6 +1253,10 @@ static class Cli
         }
 
         psi.Environment[SlotHeldVariable] = "1";
+        if (wt is not null)
+        {
+            psi.Environment[WorktreeLockHeldVariable] = WorktreeGitDir(wt);
+        }
 
         using var proc = Process.Start(psi)!;
         proc.WaitForExit();
@@ -1523,7 +1541,7 @@ static class RestoreFingerprint
             reasons.Add($"build arguments changed: '{string.Join(' ', recorded.Args)}' -> '{string.Join(' ', current.Args)}'");
         }
 
-        reasons.AddRange(Differences("file", recorded.Inputs, current.Inputs));
+        reasons.AddRange(Differences("file", BuildFiles(recorded.Inputs), BuildFiles(current.Inputs)));
         reasons.AddRange(Differences("ignored file", recorded.Ignored, current.Ignored));
         reasons.AddRange(Differences("environment variable", recorded.Env, current.Env));
         reasons.AddRange(Differences("external input", recorded.External, current.External));
@@ -1558,7 +1576,7 @@ static class RestoreFingerprint
                 drift.Add("HEAD moved");
             }
 
-            drift.AddRange(Differences("file", pre.Inputs, post.Inputs));
+            drift.AddRange(Differences("file", BuildFiles(pre.Inputs), BuildFiles(post.Inputs)));
             drift.AddRange(Differences("ignored file", pre.Ignored, post.Ignored));
             drift.AddRange(Differences("environment variable", pre.Env, post.Env));
             if (drift.Count > 0)
@@ -1611,6 +1629,10 @@ static class RestoreFingerprint
         return fp;
     }
 
+    // Records written before non-build files were excluded still list them.
+    static Dictionary<string, string> BuildFiles(IDictionary<string, string> inputs) =>
+        inputs.Where(kv => !IsNonBuildFile(kv.Key)).ToDictionary(StringComparer.Ordinal);
+
     static IEnumerable<string> Differences(string what, IDictionary<string, string> before, IDictionary<string, string> after, bool includeAdded = true)
     {
         foreach (var (key, value) in before)
@@ -1633,6 +1655,13 @@ static class RestoreFingerprint
 
     static bool IsSource(string path) => s_sourceExtensions.Contains(Path.GetExtension(path));
 
+    // Repository files that no build reads: agent and CI configuration, documentation, and top-level
+    // markdown. Adding, removing or editing them neither needs a restore nor rebuilds anything.
+    internal static bool IsNonBuildFile(string path) =>
+        path.StartsWith(".github/", StringComparison.Ordinal)
+        || path.StartsWith("docs/", StringComparison.Ordinal)
+        || (!path.Contains('/') && path.EndsWith(".md", StringComparison.OrdinalIgnoreCase));
+
     // Tracked files by blob id, plus working-tree modifications and untracked (non-ignored) files.
     static void TrackedInputs(string wt, IDictionary<string, string> map)
     {
@@ -1640,13 +1669,21 @@ static class RestoreFingerprint
         {
             int tab = entry.IndexOf('\t');
             string path = entry[(tab + 1)..];
-            map[path] = IsSource(path) ? "source" : entry[..tab].Split(' ')[1];
+            if (!IsNonBuildFile(path))
+            {
+                map[path] = IsSource(path) ? "source" : entry[..tab].Split(' ')[1];
+            }
         }
 
         var dirty = new List<string>();
         foreach (var rec in Cli.GitOut(wt, "status", "--porcelain=v1", "-z", "-uall", "--no-renames", "--ignore-submodules=all").Split('\0', StringSplitOptions.RemoveEmptyEntries))
         {
             string path = rec[3..];
+            if (IsNonBuildFile(path))
+            {
+                continue;
+            }
+
             if (!File.Exists(Path.Combine(wt, path)))
             {
                 map[path] = "deleted";
@@ -2470,7 +2507,7 @@ static class BuildCaches
 static class Scope
 {
     const int StateVersion = 1;
-    const int IndexVersion = 4;
+    const int IndexVersion = 5;
     const int MaxChangedFiles = 400;
 
     static readonly HashSet<string> s_buildLogicExtensions = new(StringComparer.OrdinalIgnoreCase)
@@ -2613,6 +2650,7 @@ static class Scope
         }
 
         changed.UnionWith(st.Dirty.Keys.Where(p => !candidates.Contains(p)));
+        changed.RemoveWhere(RestoreFingerprint.IsNonBuildFile);
         var edited = new SortedSet<string>(changed, StringComparer.Ordinal);
         changed.UnionWith(st.ScopedFiles);
         return (changed, edited);
@@ -2950,8 +2988,12 @@ static class Scope
 
     public static Index ExtractIndex(string wt, string binlog)
     {
-        string root = Path.GetFullPath(wt).TrimEnd('/') + "/";
+        string wtRoot = Path.GetFullPath(wt).TrimEnd('/') + "/";
         var build = SL.BinaryLog.ReadBuild(binlog);
+        // A seeded worktree inherits the binlog of the snapshot's build, whose paths are under the
+        // builder's checkout: index paths relative to the root the build ran in.
+        string root = BuildRoot(build) ?? wtRoot;
+        string ToWorktree(string value) => root == wtRoot ? value : value.Replace(root, wtRoot, StringComparison.Ordinal);
         var index = new Index();
         var exists = new Dictionary<string, bool>(StringComparer.Ordinal);
         var evalGlobals = new Dictionary<int, SortedDictionary<string, string>>();
@@ -2986,7 +3028,7 @@ static class Scope
 
             if (!exists.TryGetValue(rel, out bool e2))
             {
-                exists[rel] = e2 = File.Exists(full);
+                exists[rel] = e2 = File.Exists(wtRoot + rel);
             }
 
             return e2 ? rel : null;
@@ -3020,7 +3062,7 @@ static class Scope
             var globals = new SortedDictionary<string, string>(StringComparer.Ordinal);
             foreach (var p in propsFolder?.FindChild<SL.Folder>("Global")?.Children.OfType<SL.Property>() ?? [])
             {
-                globals[p.Name] = p.Value;
+                globals[p.Name] = ToWorktree(p.Value);
             }
 
             if (s_restoreGlobals.Any(globals.ContainsKey))
@@ -3095,6 +3137,20 @@ static class Scope
         });
 
         return index;
+    }
+
+    // The RepoRoot the build evaluated with (it ends with a separator).
+    static string? BuildRoot(SL.Build build)
+    {
+        foreach (var ev in build.EvaluationFolder.Children.OfType<SL.ProjectEvaluation>())
+        {
+            if (ev.FindChild<SL.Folder>("Properties")?.Children.OfType<SL.Property>().FirstOrDefault(p => p.Name == "RepoRoot") is { Value: { Length: > 1 } value })
+            {
+                return Path.GetFullPath(value).TrimEnd('/') + "/";
+            }
+        }
+
+        return null;
     }
 
     // ------------------------------------------------------------ test index (evaluation of tests.proj)

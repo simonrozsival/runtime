@@ -77,6 +77,11 @@ if want restore; then
     build "$R"; check "unchanged build skips restore" '! restored "$R"'
     echo "class A { int x; }" > "$R/src/lib/A.cs"
     build "$R"; check "editing a .cs file skips restore" '! restored "$R"'
+    mkdir -p "$R/.github/agents" "$R/docs"; echo x > "$R/.github/agents/a.md"; echo x > "$R/docs/d.md"; echo x > "$R/README.md"
+    git -C "$R" add -A > /dev/null
+    build "$R"; check "adding .github, docs and top-level markdown files skips restore" '! restored "$R"'
+    git -C "$R" rm -rqf .github docs README.md
+    build "$R"; check "...and so does removing them" '! restored "$R"'
     echo "class B {}" > "$R/src/lib/B.cs"
     build "$R"; check "adding a .cs file restores" 'restored "$R"'
     build "$R"; check "...and then skips again" '! restored "$R"'
@@ -126,6 +131,9 @@ if want scope; then
     sb --dry-run; check "a file dirty during the full build and edited back is unchanged" 'grep -q "no files changed" "$T/last.log"'
     git -C "$S" -c user.name=t -c user.email=t@t commit -qam edit
     sb --dry-run; check "committing an already built edit is unchanged" 'grep -q "no files changed" "$T/last.log"'
+    mkdir -p "$S/.github/agents" "$S/docs"; echo x > "$S/.github/agents/a.md"; echo x > "$S/docs/d.md"; echo x > "$S/README.md"
+    sb --dry-run; check ".github, docs and top-level markdown changes build nothing" 'grep -q "no files changed" "$T/last.log"'
+    rm -rf "$S/.github" "$S/docs" "$S/README.md"
     bb "$S" build-worktree -- -subset fake > "$T/last.log" 2>&1
     check "build.sh arguments build exactly what was asked" '[[ $(calls) -eq $((n + 1)) ]] && [[ "$(tail -1 "$S/artifacts/calls.log")" == "-subset fake "* ]]'
     sb --dry-run; check "...and keep the full-build record" 'grep -q "no files changed" "$T/last.log"'
@@ -160,6 +168,12 @@ if want lock; then
     sleep 2
     start=$SECONDS; BASELINE_BUILD_SLOTS=1 build "$B"; waited=$((SECONDS - start)); wait
     check "a build waits for a slot held by --exec (waited ${waited}s)" '[[ $waited -ge 1 ]]'
+
+    rm -f "$A/artifacts/concurrency.log"
+    (cd "$A" && BASELINE_BUILD_SLOTS=4 "$TOOL" build-worktree --exec -- ./build.sh -subset exec > /dev/null 2>&1) &
+    sleep 1
+    BASELINE_BUILD_SLOTS=4 build "$A"; wait
+    check "--exec holds the worktree lock, so a build in the same worktree waits" '[[ $(max_col "$A/artifacts/concurrency.log" 1) -eq 1 && $(wc -l < "$A/artifacts/concurrency.log") -eq 2 ]]'
     unset FAKE_SLEEP
 fi
 

@@ -76,7 +76,10 @@ repo, and every import recorded in the binlog. It then runs one MSBuild invocati
 implementation projects, with exactly the global properties the full build used for them (for
 multi-targeted libraries that is the inner `TargetFramework=net12.0` build, not every target
 framework). A one-line library edit takes about 5-10 seconds instead of 165-220. `--dry-run` prints
-the plan and the reason for each decision.
+the plan and the reason for each decision. Files no build reads (anything under `.github/` or
+`docs/`, and top-level `*.md`) are ignored, both here and by the restore decision. The index is
+built from the snapshot's binlog right after seeding, so paths are mapped from the builder's root to
+the worktree.
 
 It falls back to a full build when it can't prove a scoped build is enough:
 
@@ -178,11 +181,11 @@ The further the worktree is from the snapshot, the more the first build recompil
   Publishes are incremental from the previous snapshot's build. If an incremental build fails, it is
   retried once from clean; a clean failure is remembered and not retried until `update-main --force` or
   `update-main --clean`.
-- **One command per worktree.** `build-worktree` and `seed-worktree` take an exclusive lock in the
+- **One command per worktree.** `build-worktree` (including `--exec`) and `seed-worktree` take an exclusive lock in the
   worktree's git directory, so two agents or shells sharing a worktree run one at a time. Concurrent
   restores in one worktree corrupt shared NuGet intermediates (for example the CoreCLR tools'
   `obj/`). A plain `./build.sh` doesn't take the lock; don't run one alongside `build-worktree` in the same
-  worktree.
+  worktree. A `build-worktree` nested in `--exec` in the same worktree reuses its lock.
 - **Heavy-build slots.** `build-worktree` (including `--exec`) and `update-main` limit concurrent heavy builds to
   `BASELINE_BUILD_SLOTS` (default: cores / 8, at least 1) so parallel agents do not thrash the
   machine. A command started under a slot (for example `build-worktree --exec -- baseline-build.sh build-worktree`)
