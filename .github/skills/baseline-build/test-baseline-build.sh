@@ -37,8 +37,9 @@ EOF
     cat > "$wt/build.sh" <<'EOF'
 #!/usr/bin/env bash
 wt="$(cd "$(dirname "$0")" && pwd -P)"
-mkdir -p "$wt/artifacts"
+mkdir -p "$wt/artifacts" "$wt/.dotnet/sdk/9.9.9"
 echo "$*" >> "$wt/artifacts/calls.log"
+echo "env=${DOTNET_ROOT:-unset}:${DOTNET_ROOT_ARM64:-unset}:${DOTNET_MSBUILD_SDK_RESOLVER_CLI_DIR:-unset}" >> "$wt/artifacts/dotnet-env.log"
 mkdir -p "$wt/artifacts/.inflight" "$FAKE_GLOBAL_INFLIGHT"
 touch "$wt/artifacts/.inflight/$$" "$FAKE_GLOBAL_INFLIGHT/$$"
 echo "$(ls "$wt/artifacts/.inflight" | wc -l) $(ls "$FAKE_GLOBAL_INFLIGHT" | wc -l)" >> "$wt/artifacts/concurrency.log"
@@ -92,6 +93,9 @@ if want restore; then
     FAKE_ENV_CHANGE=1 build "$R"; check "an environment change restores" 'restored "$R"'
     FAKE_ENV_CHANGE=1 build "$R"; check "...and then skips again" '! restored "$R"'
     build "$R"; check "removing the variable restores" 'restored "$R"'
+    DOTNET_ROOT=/bad/root DOTNET_ROOT_ARM64=/bad/arm64 DOTNET_MSBUILD_SDK_RESOLVER_CLI_DIR=/bad/cli build "$R"
+    check "host DOTNET_ROOT* variables do not trigger restore" '! restored "$R"'
+    check "host DOTNET_ROOT* variables are scrubbed from child build.sh" '[[ "$(tail -1 "$R/artifacts/dotnet-env.log")" == "env=unset:unset:unset" ]]'
     touch -t 202001010000 "$R/artifacts/obj/lib/project.assets.json"
     build "$R"; check "a rewritten project.assets.json restores" 'restored "$R"'
     rm "$R/artifacts/obj/lib/project.assets.json"
@@ -203,7 +207,32 @@ EOF
         check "ninja has no work after relocation" 'ninja -C "$N/artifacts/obj/hello" -n -d explain 2>&1 | tee "$T/ninja.log" | grep -q "no work to do"'
         echo 'int util(void) { return 0; }' > "$N/shared/util.c"
         check "an edited source rebuilds at the new root" 'ninja -C "$N/artifacts/obj/hello" -n 2>&1 | grep -q util.c'
+        ln -s "$O" "$T/sym-old"; cp -Rp "$O" "$T/real-new"; ln -s "$T/real-new" "$T/sym-new"
+        "$TOOL" relocate "$T/sym-new/artifacts" "$T/sym-old" "$T/sym-new" > "$T/reloc-sym.log" 2>&1
+        check "relocate canonicalizes symlinked old/new roots" 'ninja -C "$T/real-new/artifacts/obj/hello" -n -d explain 2>&1 | grep -q "no work to do"'
     fi
+fi
+
+if want seed; then
+    echo "seed and snapshot scope"
+    O="$T/origin"; make_repo "$O"
+    git -C "$O" remote add origin "$O"
+    git -C "$O" checkout -q --detach HEAD
+    W1="$T/wt1"; git -C "$O" worktree add -q "$W1" -b feat1
+    ln -s "$T/seed-root-real" "$T/seed-root-link"; mkdir -p "$T/seed-root-real"
+    (cd "$W1" && FAKE_BINLOG=1 BASELINE_BUILD_ROOT="$T/seed-root-link" "$TOOL" update-main > "$T/last.log" 2>&1)
+    check "update-main publishes snapshot under symlinked BASELINE_BUILD_ROOT" '[[ $? -eq 0 ]]'
+    check "update-main records snapshot scope-state.json and full.binlog" 'ls "$T/seed-root-real"/snapshots/*/*/artifacts/obj/baseline-build/scope-state.json > /dev/null 2>&1'
+    # Simulate a legacy snapshot that has Build.binlog under artifacts/log but no artifacts/obj/baseline-build yet.
+    rm -rf "$T/seed-root-real"/snapshots/*/*/artifacts/obj/baseline-build
+    (cd "$W1" && BASELINE_BUILD_ROOT="$T/seed-root-link" "$TOOL" seed-worktree --no-refresh > "$T/last.log" 2>&1)
+    check "seed-worktree prints build-worktree hint" 'grep -q "baseline-build.sh build-worktree" "$T/last.log"'
+    check "seed-worktree populates scope-state.json and full.binlog from legacy snapshot" '[[ -f "$W1/artifacts/obj/baseline-build/scope-state.json" && -f "$W1/artifacts/obj/baseline-build/full.binlog" ]]'
+    rm -f "$W1/artifacts/calls.log"
+    (cd "$W1" && BASELINE_BUILD_ROOT="$T/seed-root-link" "$TOOL" build-worktree --no-refresh > "$T/last.log" 2>&1)
+    check "unchanged seeded worktree builds nothing without restoring" 'grep -q "no files changed" "$T/last.log" && [[ ! -f "$W1/artifacts/calls.log" ]]'
+    env_out="$(cd "$W1" && DOTNET_ROOT=/bad/root DOTNET_ROOT_ARM64=/bad/arm64 BASELINE_BUILD_ROOT="$T/seed-root-link" "$TOOL" build-worktree --no-refresh --exec -- /bin/sh -c 'printf "%s:%s" "${DOTNET_ROOT:-unset}" "${DOTNET_ROOT_ARM64:-unset}"')"
+    check "--exec inside a worktree scrubs DOTNET_ROOT*" '[[ "$env_out" == "unset:unset" ]]'
 fi
 
 if want wrapper; then

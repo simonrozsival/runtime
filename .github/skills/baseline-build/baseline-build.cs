@@ -40,9 +40,9 @@ static class Cli
 
     public static int Run(string[] args)
     {
-        s_cwd = Environment.GetEnvironmentVariable("BASELINE_BUILD_CWD") ?? Environment.CurrentDirectory;
-        s_root = Environment.GetEnvironmentVariable("BASELINE_BUILD_ROOT")
-            ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".dotnet-runtime");
+        s_cwd = CanonicalPath(Environment.GetEnvironmentVariable("BASELINE_BUILD_CWD") ?? Environment.CurrentDirectory);
+        s_root = CanonicalPath(Environment.GetEnvironmentVariable("BASELINE_BUILD_ROOT")
+            ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".dotnet-runtime"));
         if (args.Length == 0 || args[0] is "-h" or "--help" or "help")
         {
             PrintUsage();
@@ -92,10 +92,10 @@ static class Cli
                                          strict fingerprint of restore inputs (build args, every non-source
                                          build file, environment, SDK, NuGet config) and of the restore outputs
                                          and restored packages matches the record of the last successful
-                                         restore by build-worktree; otherwise restores. The first build
-                                         after a seed always restores. A -build run that fails with a
-                                         restore error is retried once with restore. --dry-run only prints
-                                         the decision.
+                                         restore by build-worktree; otherwise restores. The first full
+                                         build after a seed restores (scoped and unchanged builds do not).
+                                         A -build run that fails with a restore error is retried once with
+                                         restore. --dry-run only prints the decision.
             --exec -- <cmd...>           Instead, run any heavy command (e.g. ./build.sh host.tests -test)
                                          in a heavy-build slot and the worktree lock, without restore logic.
           status                         Show snapshots, builder and lock state.
@@ -316,6 +316,13 @@ static class Cli
             {
                 CleanBuilder(p);
             }
+            else if (Directory.Exists(Path.Combine(p.BuilderSrc, "artifacts", "log")))
+            {
+                foreach (var oldLog in Directory.EnumerateFiles(Path.Combine(p.BuilderSrc, "artifacts", "log"), "Build.binlog", SearchOption.AllDirectories))
+                {
+                    File.Delete(oldLog);
+                }
+            }
 
             // The binlog records the inputs of path-dependent hash caches, which seed rewrites for the new root.
             string[] buildCmd = ["./build.sh", .. p.BuildArgs.Split(' '), "-bl"];
@@ -353,6 +360,7 @@ static class Cli
             && Directory.EnumerateFiles(Path.Combine(p.BuilderSrc, "artifacts", "log"), "Build.binlog", SearchOption.AllDirectories)
                 .MaxBy(File.GetLastWriteTimeUtc) is { } binlog)
         {
+            Scope.RecordSnapshot(tmp, p.Name, [.. p.BuildArgs.Split(' ')], target, commitTime, binlog);
             var step = Stopwatch.StartNew();
             try
             {
@@ -562,8 +570,8 @@ static class Cli
     static int Seed(string path)
     {
         var p = GetProfile();
-        string wt = FindTopLevel(Path.GetFullPath(path, s_cwd)) ?? throw new ToolException($"{path} is not inside a git worktree");
-        if (Path.GetFullPath(wt) == Path.GetFullPath(p.BuilderSrc))
+        string wt = FindTopLevel(CanonicalPath(Path.GetFullPath(path, s_cwd))) ?? throw new ToolException($"{path} is not inside a git worktree");
+        if (wt == CanonicalPath(p.BuilderSrc))
         {
             throw new ToolException("refusing to seed the builder itself");
         }
@@ -622,13 +630,14 @@ static class Cli
             }
         }
 
-        Log($"cloned in {sw.Elapsed.TotalSeconds:F1}s; relocating {snap.Root} -> {wt}");
-        Relocation.Relocate(artifacts, snap.Root, wt);
+        string snapRoot = CanonicalPath(snap.Root);
+        Log($"cloned in {sw.Elapsed.TotalSeconds:F1}s; relocating {snapRoot} -> {wt}");
+        Relocation.Relocate(artifacts, snapRoot, wt);
         var step = Stopwatch.StartNew();
         string cachesFile = Path.Combine(snap.Dir, BuildCaches.FileName);
         if (File.Exists(cachesFile))
         {
-            var (fixedUp, skipped) = BuildCaches.Relocate(cachesFile, snap.Root, wt);
+            var (fixedUp, skipped) = BuildCaches.Relocate(cachesFile, snapRoot, wt);
             Log($"rewrote {fixedUp} path-dependent hash caches ({skipped} left as-is) in {step.Elapsed.TotalSeconds:F1}s");
         }
 
@@ -636,20 +645,23 @@ static class Cli
         int changed = Retime(wt, snap.Commit);
         Log($"retimed sources in {step.Elapsed.TotalSeconds:F1}s");
 
-        // Retiming invalidates the index's stat data; refresh it while the PCHs rebuild.
+        // Retiming invalidates the index's stat data; refresh it and index the snapshot's binlog while the PCHs rebuild.
         var gitRefresh = System.Threading.Tasks.Task.Run(() =>
         {
             var gitStep = Stopwatch.StartNew();
             RunQuiet(wt, "git", "update-index", "-q", "--refresh");
             return gitStep.Elapsed;
         });
+        var scopeSeed = System.Threading.Tasks.Task.Run(() =>
+            Scope.SeedFromSnapshot(wt, p.Name, [.. p.BuildArgs.Split(' ')], snap.Commit, snap.CommitTime));
         RebuildPrecompiledHeaders(artifacts);
         Log($"refreshed git index in {gitRefresh.Result.TotalSeconds:F1}s (in parallel)");
+        scopeSeed.GetAwaiter().GetResult();
         File.WriteAllText(Path.Combine(artifacts, ".baseline-build.json"),
             new JsonObject { ["snapshot"] = snap.Id, ["commit"] = snap.Commit, ["profile"] = p.Name, ["seeded"] = DateTimeOffset.UtcNow.ToString("o") }.ToJsonString());
 
         Log($"seeded in {sw.Elapsed.TotalSeconds:F1}s; {changed} files differ from the snapshot commit");
-        Console.WriteLine($"next: cd {wt} && {Path.Combine(".github", "skills", "baseline-build", "baseline-build.sh")} build");
+        Console.WriteLine($"next: cd {wt} && {Path.Combine(".github", "skills", "baseline-build", "baseline-build.sh")} build-worktree");
         MaybeRefreshInBackground(p);
 
         return 0;
@@ -778,9 +790,24 @@ static class Cli
         return fullRc;
     }
 
+    internal static void ScrubDotnetEnvironment(IDictionary<string, string?> env)
+    {
+        foreach (var key in env.Keys.Where(IsHostDotnetVariable).ToList())
+        {
+            env.Remove(key);
+        }
+    }
+
+    internal static bool IsHostDotnetVariable(string name) =>
+        name.Equals("DOTNET_ROOT", StringComparison.OrdinalIgnoreCase)
+        || name.StartsWith("DOTNET_ROOT_", StringComparison.OrdinalIgnoreCase)
+        || name.StartsWith("DOTNET_ROOT(", StringComparison.OrdinalIgnoreCase)
+        || name.Equals("DOTNET_MSBUILD_SDK_RESOLVER_CLI_DIR", StringComparison.OrdinalIgnoreCase);
+
     internal static void ConfigureBuildProcess(ProcessStartInfo psi)
     {
         string wt = psi.WorkingDirectory;
+        ScrubDotnetEnvironment(psi.Environment);
         PrimeEvaluationEnvironment(wt, psi.Environment);
         psi.Environment[SlotHeldVariable] = "1";
         psi.Environment["DOTNET_MULTILEVEL_LOOKUP"] = "0";
@@ -919,6 +946,7 @@ static class Cli
             psi.ArgumentList.Add(a);
         }
 
+        ScrubDotnetEnvironment(psi.Environment);
         PrimeEvaluationEnvironment(wt, psi.Environment);
         psi.Environment[SlotHeldVariable] = "1";
 
@@ -1156,7 +1184,7 @@ static class Cli
             throw new ToolException("usage: relocate <artifacts> <oldRoot> <newRoot>");
         }
 
-        Relocation.Relocate(Path.GetFullPath(s_positional[0], s_cwd), s_positional[1], s_positional[2]);
+        Relocation.Relocate(CanonicalPath(Path.GetFullPath(s_positional[0], s_cwd)), CanonicalPath(s_positional[1]), CanonicalPath(s_positional[2]));
         return 0;
     }
 
@@ -1255,6 +1283,7 @@ static class Cli
         psi.Environment[SlotHeldVariable] = "1";
         if (wt is not null)
         {
+            ScrubDotnetEnvironment(psi.Environment);
             psi.Environment[WorktreeLockHeldVariable] = WorktreeGitDir(wt);
         }
 
@@ -1305,6 +1334,85 @@ static class Cli
         }
     }
 
+    internal static void CloneFile(string src, string dst)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(dst)!);
+        File.Delete(dst);
+        if (OperatingSystem.IsMacOS() && clonefile(src, dst, 0) == 0)
+        {
+            return;
+        }
+
+        File.Copy(src, dst, overwrite: true);
+    }
+
+    // Resolves symlinks along existing path components (e.g. /tmp -> /private/tmp on macOS) even when leaf
+    // segments do not exist yet, so snapshot/worktree roots match CMake and MSBuild's physical paths.
+    internal static string CanonicalPath(string path)
+    {
+        string full = Path.GetFullPath(path);
+        if (OperatingSystem.IsWindows())
+        {
+            return full;
+        }
+
+        var parts = new Queue<string>(full.Split('/', StringSplitOptions.RemoveEmptyEntries));
+        string cur = "/";
+        int links = 0;
+        while (parts.TryDequeue(out var part))
+        {
+            if (part == ".")
+            {
+                continue;
+            }
+
+            if (part == "..")
+            {
+                cur = Path.GetDirectoryName(cur) ?? "/";
+                continue;
+            }
+
+            string next = cur == "/" ? "/" + part : cur + "/" + part;
+            if (!Path.Exists(next))
+            {
+                cur = next;
+                while (parts.TryDequeue(out var rem))
+                {
+                    cur = Path.Combine(cur, rem);
+                }
+
+                return cur;
+            }
+
+            FileSystemInfo fsi = Directory.Exists(next) ? new DirectoryInfo(next) : new FileInfo(next);
+            if (fsi.LinkTarget is { } target && ++links <= 40)
+            {
+                var rest = parts.ToList();
+                parts.Clear();
+                foreach (var tp in target.Split('/', StringSplitOptions.RemoveEmptyEntries))
+                {
+                    parts.Enqueue(tp);
+                }
+
+                foreach (var rp in rest)
+                {
+                    parts.Enqueue(rp);
+                }
+
+                if (target.StartsWith('/'))
+                {
+                    cur = "/";
+                }
+            }
+            else
+            {
+                cur = next;
+            }
+        }
+
+        return cur;
+    }
+
     [DllImport("libc", SetLastError = true)]
     static extern int clonefile(string src, string dst, uint flags);
 
@@ -1318,7 +1426,7 @@ static class Cli
         }
 
         var (rc, output) = Capture(dir, "git", "rev-parse", "--show-toplevel");
-        return rc == 0 ? output.Trim() : null;
+        return rc == 0 ? CanonicalPath(output.Trim()) : null;
     }
 
     static string DetectRemote(string repo)
@@ -1353,7 +1461,10 @@ static class Cli
     static IEnumerable<string> GitLines(string repo, params string[] args) =>
         GitOut(repo, args).Split('\n', StringSplitOptions.RemoveEmptyEntries);
 
-    internal static (int ExitCode, string Output) Capture(string? cwd, string file, params string[] args)
+    internal static (int ExitCode, string Output) Capture(string? cwd, string file, params string[] args) =>
+        CaptureConfigured(cwd, null, file, args);
+
+    internal static (int ExitCode, string Output) CaptureConfigured(string? cwd, Action<ProcessStartInfo>? configure, string file, params string[] args)
     {
         var psi = new ProcessStartInfo(file) { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false };
         if (cwd is not null)
@@ -1365,6 +1476,8 @@ static class Cli
         {
             psi.ArgumentList.Add(a);
         }
+
+        configure?.Invoke(psi);
 
         using var proc = Process.Start(psi)!;
         var stderr = proc.StandardError.ReadToEndAsync();
@@ -1383,6 +1496,7 @@ static class Cli
             psi.ArgumentList.Add(a);
         }
 
+        ScrubDotnetEnvironment(psi.Environment);
         psi.Environment.Remove("USE_SCCACHE");
         psi.Environment[SlotHeldVariable] = "1";
         using var log = new StreamWriter(logPath, append: true) { AutoFlush = true };
@@ -1618,7 +1732,7 @@ static class RestoreFingerprint
         foreach (System.Collections.DictionaryEntry e in Environment.GetEnvironmentVariables())
         {
             string key = (string)e.Key;
-            if (!s_envDeny.Contains(key) && !s_envDenyPrefixes.Any(p => key.StartsWith(p, StringComparison.Ordinal)))
+            if (!s_envDeny.Contains(key) && !Cli.IsHostDotnetVariable(key) && !s_envDenyPrefixes.Any(p => key.StartsWith(p, StringComparison.Ordinal)))
             {
                 fp.Env[key] = Sha(Encoding.UTF8.GetBytes((string?)e.Value ?? ""));
             }
@@ -1996,7 +2110,9 @@ static class Relocation
         int rewritten = 0;
         foreach (var file in Directory.EnumerateFiles(artifacts, "*", opts))
         {
-            if (Path.GetFileName(file) is ".ninja_log" or ".ninja_deps")
+            if (Path.GetFileName(file) is ".ninja_log" or ".ninja_deps"
+                || file.EndsWith(".binlog", StringComparison.OrdinalIgnoreCase)
+                || file.EndsWith(".gz", StringComparison.OrdinalIgnoreCase))
             {
                 continue;
             }
@@ -2623,9 +2739,55 @@ static class Scope
         }
 
         Directory.CreateDirectory(Dir(wt));
-        File.Copy(log.FullName, BinlogPath(wt), overwrite: true);
+        Cli.CloneFile(log.FullName, BinlogPath(wt));
         SaveState(wt, st);
         return null;
+    }
+
+    // Records the snapshot's full build in the snapshot directory at publish time.
+    public static void RecordSnapshot(string snapshotDir, string profile, List<string> args, string commit, DateTimeOffset commitTime, string binlog)
+    {
+        Directory.CreateDirectory(Dir(snapshotDir));
+        Cli.CloneFile(binlog, BinlogPath(snapshotDir));
+        SaveState(snapshotDir, new State { Version = StateVersion, Profile = profile, Args = args, Head = commit, Time = commitTime });
+    }
+
+    // Populates the worktree's full-build record and pre-warms its product index from the snapshot's binlog
+    // (including snapshots published before RecordSnapshot existed, which still carry Build.binlog under artifacts/log).
+    public static void SeedFromSnapshot(string wt, string profile, List<string> args, string commit, DateTimeOffset commitTime)
+    {
+        string? binlog = File.Exists(BinlogPath(wt)) ? BinlogPath(wt)
+            : Directory.Exists(Path.Combine(wt, "artifacts", "log"))
+                ? Directory.EnumerateFiles(Path.Combine(wt, "artifacts", "log"), "Build.binlog", SearchOption.AllDirectories)
+                    .MaxBy(File.GetLastWriteTimeUtc)
+                : null;
+        if (binlog is null)
+        {
+            foreach (var f in new[] { StatePath(wt), BinlogPath(wt), IndexPath(wt), TestIndexPath(wt) })
+            {
+                File.Delete(f);
+            }
+
+            return;
+        }
+
+        Directory.CreateDirectory(Dir(wt));
+        File.Delete(IndexPath(wt));
+        File.Delete(TestIndexPath(wt));
+        if (binlog != BinlogPath(wt))
+        {
+            Cli.CloneFile(binlog, BinlogPath(wt));
+        }
+
+        SaveState(wt, new State { Version = StateVersion, Profile = profile, Args = args, Head = commit, Time = commitTime });
+        try
+        {
+            LoadIndex(wt);
+        }
+        catch (Exception e) when (e is IOException or InvalidDataException or FormatException or EndOfStreamException)
+        {
+            // Keep the full-build record; MakePlan reports an unreadable binlog if a later edit needs the index.
+        }
     }
 
     // Files whose content differs from what the last full build saw, plus files a scoped build has
@@ -2988,12 +3150,16 @@ static class Scope
 
     public static Index ExtractIndex(string wt, string binlog)
     {
-        string wtRoot = Path.GetFullPath(wt).TrimEnd('/') + "/";
+        string wtRoot = Cli.CanonicalPath(wt).TrimEnd('/') + "/";
         var build = SL.BinaryLog.ReadBuild(binlog);
         // A seeded worktree inherits the binlog of the snapshot's build, whose paths are under the
         // builder's checkout: index paths relative to the root the build ran in.
         string root = BuildRoot(build) ?? wtRoot;
-        string ToWorktree(string value) => root == wtRoot ? value : value.Replace(root, wtRoot, StringComparison.Ordinal);
+        string rootTrim = root.TrimEnd('/');
+        string wtTrim = wtRoot.TrimEnd('/');
+        string ToWorktree(string value) => root == wtRoot ? value
+            : value == rootTrim ? wtTrim
+            : value.Replace(root, wtRoot, StringComparison.Ordinal);
         var index = new Index();
         var exists = new Dictionary<string, bool>(StringComparer.Ordinal);
         var evalGlobals = new Dictionary<int, SortedDictionary<string, string>>();
@@ -3146,7 +3312,7 @@ static class Scope
         {
             if (ev.FindChild<SL.Folder>("Properties")?.Children.OfType<SL.Property>().FirstOrDefault(p => p.Name == "RepoRoot") is { Value: { Length: > 1 } value })
             {
-                return Path.GetFullPath(value).TrimEnd('/') + "/";
+                return Cli.CanonicalPath(value).TrimEnd('/') + "/";
             }
         }
 
@@ -3183,7 +3349,7 @@ static class Scope
         }
 
         var tests = new TestIndex();
-        string root = Path.GetFullPath(wt).TrimEnd('/') + "/";
+        string root = Cli.CanonicalPath(wt).TrimEnd('/') + "/";
         string R(string p) => p.StartsWith(root, StringComparison.Ordinal) ? p[root.Length..] : p;
         foreach (var line in File.ReadLines(path).Skip(1))
         {
@@ -3204,7 +3370,7 @@ static class Scope
         string dir = Dir(wt);
         Directory.CreateDirectory(dir);
         var globals = TestGlobals(index);
-        var (rc, output) = Cli.Capture(wt, DotnetPath(wt),
+        var (rc, output) = Cli.CaptureConfigured(wt, Cli.ConfigureBuildProcess, DotnetPath(wt),
             ["msbuild", "src/libraries/tests.proj", "-getItem:ProjectReference", "-nologo", .. globals.Select(kv => $"-p:{kv.Key}={MSBuildEscape(kv.Value)}")]);
         if (rc != 0)
         {
@@ -3262,13 +3428,13 @@ static class Scope
         var lines = testProjects.Select(t => "T\t" + t).ToList();
         var indexed = new HashSet<string>(StringComparer.Ordinal);
         var batch = testProjects;
-        string root = Path.GetFullPath(wt).TrimEnd('/') + "/";
+        string root = Cli.CanonicalPath(wt).TrimEnd('/') + "/";
         for (int depth = 0; depth < 4 && batch.Count > 0; depth++)
         {
             indexed.UnionWith(batch);
             string outFile = Path.Combine(dir, "test-index.out");
             WriteDriver(Path.Combine(dir, "test-index.proj"), batch, hooks, "BaselineBuildIndex", outFile);
-            (rc, output) = Cli.Capture(wt, DotnetPath(wt), "msbuild", Path.Combine(dir, "test-index.proj"), "-t:Run", "-m", "-nologo", "-v:q");
+            (rc, output) = Cli.CaptureConfigured(wt, Cli.ConfigureBuildProcess, DotnetPath(wt), "msbuild", Path.Combine(dir, "test-index.proj"), "-t:Run", "-m", "-nologo", "-v:q");
             if (rc != 0)
             {
                 throw new ToolException($"cannot index the library test projects:\n{output}");

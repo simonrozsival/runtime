@@ -65,9 +65,9 @@ exists, build the baseline as shown above.
 
 | Component | Profile | Notes |
 |-----------|---------|-------|
-| Libraries, Tools | `rel` | Libraries are Release: pass `-c Release` to `dotnet build` / `dotnet test` |
+| Libraries, Tools | `chk` (default) or `rel` | Libraries are Release in both profiles: pass `-c Release` to `dotnet build` / `dotnet test` |
 | CoreCLR | `chk` | Runtime is Checked, libraries Release; use `-rc checked` (e.g. `build-worktree -- clr.runtime -rc checked`) |
-| Host | `rel` | Covers `clr+libs+host -rc release -lc release` |
+| Host | `chk` (default) or `rel` | Both build `clr+libs+host` with Release libraries and host (`chk` uses `-rc checked`) |
 | Runtime Tests | `chk` | Covers `clr+libs -lc release -rc checked` |
 | Mono, WASM/WASI, Build Tasks | none | Use the commands above |
 

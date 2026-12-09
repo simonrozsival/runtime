@@ -54,8 +54,8 @@ Restore is skipped only if the current fingerprint matches the record exactly. A
 unreadable or different causes a restore, and `build-worktree` logs why. The record is not written if any
 input changed while restoring or if a restored package is missing. There is one record per set of
 build arguments. A restore with other arguments, or a plain `./build.sh`, rewrites the restore
-outputs and so invalidates the other records. The first `build-worktree` after a seed always restores
-(about 15-25 seconds). If a `-build` run fails with a restore error (`NETSDK1004`, `NU1xxx`), it is
+outputs and so invalidates the other records. The first full `build-worktree` after a seed restores
+(about 15-25 seconds; scoped library builds and unchanged trees do not). If a `-build` run fails with a restore error (`NETSDK1004`, `NU1xxx`), it is
 retried once with restore. `--restore` forces a restore, `--no-restore` skips it unconditionally,
 and `--dry-run` only prints the decision.
 
@@ -89,7 +89,9 @@ It falls back to a full build when it can't prove a scoped build is enough:
   is imported by a project;
 - a changed file is read by anything other than a library implementation project under
   `src/libraries/*/src/` with a reference assembly (native code, CoreLib, the host, ref projects,
-  tools), or by a project the full build didn't build directly;
+  tools), or by a project the full build didn't build directly (for native library shims under
+  `src/native/libs/` or `src/native/external/`, `$S build-worktree -- libs.native -c release`
+  rebuilds and binplaces them into `testhost` in a few seconds);
 - a new or unowned file is not an input of a library test project.
 
 Files a scoped build compiled stay in scope until the next full build, so reverting an edit rebuilds
@@ -140,6 +142,7 @@ $S seed-worktree ../my-feature --branch my-feature
 # Other build.sh arguments go after --; restore is still decided automatically.
 # If you pass an action yourself (-restore, -build, -rebuild, -clean, ...), it is used as-is.
 $S build-worktree
+$S build-worktree -- libs.native -c release      # rebuild native library shims into testhost
 $S build-worktree -- clr.runtime+libs -c release -rc checked
 $S build-worktree --test         # also build and run the tests affected by the edits
 $S build-worktree --test --focused   # only the focused tests; warns about the ones not run
