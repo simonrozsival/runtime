@@ -1410,7 +1410,43 @@ void Ref_ScanSizedRefHandles(uint32_t condemned, uint32_t maxgen, ScanContext* s
 
 #ifdef FEATURE_JAVAMARSHAL
 
+// Open-addressing set of the unreachable bridge objects' addresses. Lookups only compare
+// pointers and never dereference a weak handle's target.
+struct BridgeObjectSet
+{
+    Object** slots;
+    size_t mask;
+};
+
+static size_t BridgeObjectSetSlot(const BridgeObjectSet* set, Object* object)
+{
+    return (size_t)(((uint64_t)(uintptr_t)object >> 3) * 0x9E3779B97F4A7C15ull >> 32) & set->mask;
+}
+
+static bool BridgeObjectSetContains(const BridgeObjectSet* set, Object* object)
+{
+    for (size_t i = BridgeObjectSetSlot(set, object); ; i = (i + 1) & set->mask)
+    {
+        Object* slot = set->slots[i];
+        if (slot == object)
+            return true;
+        if (slot == NULL)
+            return false;
+    }
+}
+
+// param2 is a BridgeObjectSet of the unreachable bridge objects.
 static void NullBridgeObjectWeakRef(Object **handle, uintptr_t *pExtraInfo, uintptr_t param1, uintptr_t param2)
+{
+    Object* weakRef = *handle;
+    if (weakRef != NULL && BridgeObjectSetContains((const BridgeObjectSet*)param2, weakRef))
+    {
+        LOG((LF_GC, LL_INFO100, LOG_HANDLE_OBJECT_CLASS("Null bridge Weak-", handle, "to unreachable ", weakRef)));
+        *handle = NULL;
+    }
+}
+
+static void NullBridgeObjectWeakRefLinear(Object **handle, uintptr_t *pExtraInfo, uintptr_t param1, uintptr_t param2)
 {
     size_t length = (size_t)param1;
     Object*** bridgeHandleArray = (Object***)param2;
@@ -1419,7 +1455,6 @@ static void NullBridgeObjectWeakRef(Object **handle, uintptr_t *pExtraInfo, uint
     for (size_t i = 0; i < length; i++)
     {
         Object* bridgeRef = *bridgeHandleArray[i];
-        // FIXME Store these objects in a hashtable in order to optimize lookup
         if (weakRef == bridgeRef)
         {
             LOG((LF_GC, LL_INFO100, LOG_HANDLE_OBJECT_CLASS("Null bridge Weak-", handle, "to unreachable ", weakRef)));
@@ -1440,6 +1475,38 @@ void Ref_NullBridgeObjectsWeakRefs(size_t length, void* unreachableObjectHandles
     // WeakReference access from managed code should wait for this to finish as part
     // of bridge processing finish. Other GCHandle accesses could be racy with this.
 
+    if (length == 0)
+        return;
+
+    // Looking up every weak handle in a hash set keeps this O(handles + length) instead of
+    // O(handles * length). A capacity of at least 8 * length keeps the probe sequences short.
+    Object*** unreachableHandles = (Object***)unreachableObjectHandles;
+    BridgeObjectSet set;
+    set.mask = 15;
+    while (set.mask < 8 * length - 1)
+        set.mask = set.mask * 2 + 1;
+    set.slots = new (nothrow) Object*[set.mask + 1];
+
+    HANDLESCANPROC proc = NullBridgeObjectWeakRefLinear;
+    uintptr_t param = (uintptr_t)unreachableObjectHandles;
+    if (set.slots != NULL)
+    {
+        memset(set.slots, 0, (set.mask + 1) * sizeof(Object*));
+        for (size_t i = 0; i < length; i++)
+        {
+            Object* object = *unreachableHandles[i];
+            if (object == NULL)
+                continue;
+
+            size_t slot = BridgeObjectSetSlot(&set, object);
+            while (set.slots[slot] != NULL && set.slots[slot] != object)
+                slot = (slot + 1) & set.mask;
+            set.slots[slot] = object;
+        }
+        proc = NullBridgeObjectWeakRef;
+        param = (uintptr_t)&set;
+    }
+
     int max_slots = getNumberOfSlots();
     uint32_t handleType[] = { HNDTYPE_WEAK_SHORT, HNDTYPE_WEAK_LONG };
 
@@ -1454,12 +1521,14 @@ void Ref_NullBridgeObjectsWeakRefs(size_t length, void* unreachableObjectHandles
                 {
                     HHANDLETABLE hTable = walk->pBuckets[i]->pTable[j];
                     if (hTable)
-                        HndEnumHandles(hTable, handleType, 2, NullBridgeObjectWeakRef, length, (uintptr_t)unreachableObjectHandles, false);
+                        HndEnumHandles(hTable, handleType, 2, proc, length, param, false);
                 }
             }
         }
         walk = walk->pNext;
     }
+
+    delete[] set.slots;
 }
 
 void CALLBACK GetBridgeObjectsForProcessing(_UNCHECKED_OBJECTREF* pObjRef, uintptr_t* pExtraInfo, uintptr_t lp1, uintptr_t lp2)
